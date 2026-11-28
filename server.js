@@ -829,8 +829,36 @@ app.post('/api/sync/push', async (req, res) => {
 });
 
 initDatabase().then(() => {
-  app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT}`));
+  
+// === MERI DUKAAN POS SYNC ROUTE START ===
+try {
+  const cors = require("cors");
+  if (typeof app !== "undefined" && app && typeof app.use === "function") {
+    app.use(cors({ origin: true, credentials: true }));
+  }
+} catch (_) {}
+
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use("/api", require("./routes/posSync"));
+}
+// === MERI DUKAAN POS SYNC ROUTE END ===
+
+app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT}`));
 }).catch((err) => {
   console.error('DB init error:', err);
-  app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT} (fallback)`));
+  
+// === MERI DUKAAN POS SYNC ROUTE START ===
+try {
+  const cors = require("cors");
+  if (typeof app !== "undefined" && app && typeof app.use === "function") {
+    app.use(cors({ origin: true, credentials: true }));
+  }
+} catch (_) {}
+
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use("/api", require("./routes/posSync"));
+}
+// === MERI DUKAAN POS SYNC ROUTE END ===
+
+app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT} (fallback)`));
 });
