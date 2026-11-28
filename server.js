@@ -5,6 +5,21 @@ import crypto from 'crypto';
 
 const { Pool } = pg;
 const app = express();
+
+// === MERI DUKAAN AUTH ROUTE START ===
+import authFallbackRouter from "./routes/authFallback.mjs";
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use((req, res, next) => {
+    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
+    res.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+  app.use("/api/auth", authFallbackRouter);
+  app.use("/auth", authFallbackRouter);
+}
+// === MERI DUKAAN AUTH ROUTE END ===
 const PORT = Number(process.env.PORT || 10000);
 const DATABASE_URL = process.env.DATABASE_URL || '';
 
@@ -865,10 +880,4 @@ if (typeof app !== "undefined" && app && typeof app.use === "function") {
 }
 // === MERI DUKAAN POS SYNC ROUTE END ===
 
-// === MERI DUKAAN AUTH ROUTE START ===
-import authFallbackRouter from "./routes/authFallback.mjs";
-if (typeof app !== "undefined" && app && typeof app.use === "function") {
-  app.use("/api/auth", authFallbackRouter);
-  app.use("/auth", authFallbackRouter);
-}
-// === MERI DUKAAN AUTH ROUTE END ===
+

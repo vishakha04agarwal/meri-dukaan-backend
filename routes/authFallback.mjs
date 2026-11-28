@@ -6,9 +6,6 @@ const router = Router();
 router.post("/login", (req, res) => {
   const { phone, mobile, password, pin, role } = req.body || {};
   const cleanPhone = String(phone || mobile || "").trim();
-  if (!cleanPhone && !password && !pin) {
-    return res.status(400).json({ ok: false, error: "Phone/password or PIN required" });
-  }
   const token = crypto.randomBytes(24).toString("hex");
   return res.json({
     ok: true,
