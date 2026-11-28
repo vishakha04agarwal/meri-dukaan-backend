@@ -104,6 +104,9 @@ async function initDatabase() {
       owner_pin TEXT DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_phone TEXT DEFAULT '';
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_whatsapp TEXT DEFAULT '';
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS icon_key TEXT DEFAULT 'store';
     CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
       session_data JSONB NOT NULL,
@@ -143,6 +146,10 @@ async function initDatabase() {
       variants JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS supplier_agency TEXT DEFAULT '';
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS supplier_person TEXT DEFAULT '';
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS supplier_phone TEXT DEFAULT '';
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS expiry_date TEXT DEFAULT '';
     CREATE TABLE IF NOT EXISTS bills (
       id TEXT PRIMARY KEY,
       shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
@@ -235,6 +242,55 @@ async function resolveSessionFromReq(req) {
   }
   return entry.session_data;
 }
+
+
+app.get('/api/barcode/:code', async (req, res) => {
+  const code = String(req.params.code || '').replace(/[^0-9A-Za-z-]/g, '').trim();
+  if (!code) return res.status(400).json({ error: 'Invalid barcode' });
+
+  try {
+    if (pool) {
+      const localRes = await pool.query('SELECT * FROM items WHERE barcode = $1 LIMIT 1', [code]);
+      if (localRes.rows[0]) {
+        const row = localRes.rows[0];
+        return res.json({
+          source: 'local',
+          product: {
+            name: row.name,
+            price: Number(row.price || 0),
+            cost: Number(row.cost || 0),
+            expiryDate: row.expiry_date || ''
+          }
+        });
+      }
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const resp = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const data = await resp.json();
+      const prod = data?.product;
+      if (prod && (prod.product_name || prod.product_name_en)) {
+        const baseName = String(prod.product_name || prod.product_name_en || '').trim();
+        const qtyStr = String(prod.quantity || '').trim();
+        const fullName = qtyStr && !baseName.includes(qtyStr) ? `${baseName} ${qtyStr}`.trim() : baseName;
+        return res.json({
+          source: 'openfoodfacts',
+          product: {
+            name: fullName,
+            brand: String(prod.brands || '').trim(),
+            quantity: qtyStr
+          }
+        });
+      }
+    }
+    return res.status(404).json({ error: 'Product not found' });
+  } catch (err) {
+    return res.status(502).json({ error: 'Barcode lookup failed' });
+  }
+});
 
 app.get('/api/health', async (_req, res) => {
   let dbConnected = false;
@@ -640,6 +696,49 @@ app.post('/api/items', async (req, res) => {
   } catch (err) {
     console.error('Save item error:', err);
     return res.status(500).json({ error: 'आइटम सेव नहीं हो पाया' });
+  }
+});
+
+
+app.patch('/api/items/:id', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner' && !sess.permissions?.editStock) return res.status(403).json({ error: 'अनुमति नहीं है' });
+
+    const itemId = String(req.params.id || '');
+    const supplierAgency = req.body.supplierAgency !== undefined ? String(req.body.supplierAgency).trim() : undefined;
+    const supplierPerson = req.body.supplierPerson !== undefined ? String(req.body.supplierPerson).trim() : undefined;
+    const supplierPhone = req.body.supplierPhone !== undefined ? normalizePhone(req.body.supplierPhone) : undefined;
+    const expiryDate = req.body.expiryDate !== undefined ? String(req.body.expiryDate).trim() : undefined;
+
+    if (pool) {
+      const curRes = await pool.query('SELECT * FROM items WHERE id = $1 AND shop_id = $2 LIMIT 1', [itemId, sess.shopId]);
+      const cur = curRes.rows[0];
+      if (!cur) return res.status(404).json({ error: 'आइटम नहीं मिला' });
+
+      const nextAg = supplierAgency !== undefined ? supplierAgency : (cur.supplier_agency || '');
+      const nextPerson = supplierPerson !== undefined ? supplierPerson : (cur.supplier_person || '');
+      const nextPhone = supplierPhone !== undefined ? supplierPhone : (cur.supplier_phone || '');
+      const nextExp = expiryDate !== undefined ? expiryDate : (cur.expiry_date || '');
+
+      await pool.query(
+        'UPDATE items SET supplier_agency = $1, supplier_person = $2, supplier_phone = $3, expiry_date = $4 WHERE id = $5 AND shop_id = $6',
+        [nextAg, nextPerson, nextPhone, nextExp, itemId, sess.shopId]
+      );
+      return res.json({ ok: true, id: itemId, supplierAgency: nextAg, supplierPerson: nextPerson, supplierPhone: nextPhone, expiryDate: nextExp });
+    }
+
+    const it = memoryDb.items.find(x => x.id === itemId && x.shop_id === sess.shopId);
+    if (!it) return res.status(404).json({ error: 'आइटम नहीं मिला' });
+    if (supplierAgency !== undefined) it.supplierAgency = supplierAgency;
+    if (supplierPerson !== undefined) it.supplierPerson = supplierPerson;
+    if (supplierPhone !== undefined) it.supplierPhone = supplierPhone;
+    if (expiryDate !== undefined) it.expiryDate = expiryDate;
+    return res.json({ ok: true, item: it });
+  } catch (err) {
+    console.error('Patch item error:', err);
+    return res.status(500).json({ error: 'आइटम अपडेट नहीं हो पाया' });
   }
 });
 
