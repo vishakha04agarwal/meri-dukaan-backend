@@ -6,6 +6,13 @@ import crypto from 'crypto';
 const { Pool } = pg;
 const app = express();
 
+// === MERI DUKAAN SYNC & AUTH OVERRIDE START ===
+import syncAndAuthRouter from "./routes/syncAndAuth.mjs";
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use("/api", syncAndAuthRouter);
+}
+// === MERI DUKAAN SYNC & AUTH OVERRIDE END ===
+
 // === MERI DUKAAN AUTH ROUTE START ===
 import authFallbackRouter from "./routes/authFallback.mjs";
 if (typeof app !== "undefined" && app && typeof app.use === "function") {
