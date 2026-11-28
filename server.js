@@ -34,13 +34,6 @@ const DEFAULT_PERMISSIONS = {
   canManageStaff: false
 };
 
-const DEFAULT_ITEMS = [
-  { id: 'item-necklace', name: 'Necklace', selling_price: 1499, stock: 18 },
-  { id: 'item-bangles', name: 'Designer Bangles', selling_price: 799, stock: 24 },
-  { id: 'item-earrings', name: 'Jhumka Earrings', selling_price: 549, stock: 30 },
-  { id: 'item-giftbox', name: 'Bridal Gift Box', selling_price: 999, stock: 12 }
-];
-
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
@@ -116,33 +109,6 @@ async function initDatabase() {
   `);
 }
 
-async function seedDefaultItemsForShop(shopId) {
-  if (pool) {
-    const existing = await pool.query('SELECT COUNT(*)::int AS cnt FROM items WHERE shop_id = $1', [shopId]);
-    if ((existing.rows[0]?.cnt || 0) === 0) {
-      for (let i = 0; i < DEFAULT_ITEMS.length; i++) {
-        const it = DEFAULT_ITEMS[i];
-        await pool.query(
-          'INSERT INTO items (id, shop_id, name, selling_price, stock) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
-          [`${it.id}-${shopId.slice(-5)}-${i}`, shopId, it.name, it.selling_price, it.stock]
-        );
-      }
-    }
-  } else {
-    if (!memoryDb.items.some((x) => x.shop_id === shopId)) {
-      DEFAULT_ITEMS.forEach((it, i) => {
-        memoryDb.items.push({
-          id: `${it.id}-${shopId.slice(-5)}-${i}`,
-          shop_id: shopId,
-          name: it.name,
-          selling_price: it.selling_price,
-          stock: it.stock
-        });
-      });
-    }
-  }
-}
-
 function issueSessionToken(sessionPayload) {
   const token = crypto.randomBytes(24).toString('hex');
   memoryDb.tokens.set(token, sessionPayload);
@@ -209,7 +175,6 @@ app.post('/api/auth/register', async (req, res) => {
         'INSERT INTO shops (id, shop_name, owner_phone, owner_password) VALUES ($1, $2, $3, $4)',
         [shopId, shopName, phone, password]
       );
-      await seedDefaultItemsForShop(shopId);
 
       return res.status(201).json({
         shop: { id: shopId, shopName, ownerPhone: phone }
@@ -222,9 +187,7 @@ app.post('/api/auth/register', async (req, res) => {
         return res.status(409).json({ error: 'Shop name or mobile number already registered' });
       }
       const shopId = `shop-${Date.now()}`;
-      const record = { id: shopId, shop_name: shopName, owner_phone: phone, owner_password: password };
-      memoryDb.shops.push(record);
-      await seedDefaultItemsForShop(shopId);
+      memoryDb.shops.push({ id: shopId, shop_name: shopName, owner_phone: phone, owner_password: password });
 
       return res.status(201).json({
         shop: { id: shopId, shopName, ownerPhone: phone }
@@ -323,8 +286,6 @@ app.post('/api/auth/login', async (req, res) => {
       if (method === 'password' && shopRow.owner_password !== password) {
         return res.status(401).json({ error: 'Invalid password' });
       }
-
-      await seedDefaultItemsForShop(shopRow.id);
 
       const sessionObj = {
         role: 'owner',
