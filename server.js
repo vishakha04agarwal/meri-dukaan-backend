@@ -1,582 +1,283 @@
 const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
-const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
 
 app.use(cors({ origin: '*' }));
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
-const SUPABASE_URL = process.env.SUPABASE_URL || '';
-const SUPABASE_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_ANON_KEY ||
-  '';
-
-const supabase =
-  SUPABASE_URL && SUPABASE_KEY
-    ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-        auth: { persistSession: false, autoRefreshToken: false }
-      })
-    : null;
-
-const memoryStore = {
+const store = {
   shops: [],
-  items: [],
-  bills: [],
   staff: [],
   invites: [],
-  sessions: {}
+  sessions: {},
+  shopData: {}
 };
 
 function todayKey() {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
 function normPhone(val) {
   return String(val || '').replace(/\D/g, '').slice(-10);
 }
 
-function hashPassword(pwd) {
+function hashPwd(pwd) {
   return crypto.createHash('sha256').update(String(pwd || '')).digest('hex');
 }
 
-function createToken() {
-  return crypto.randomBytes(24).toString('hex');
+function ensureShopState(shop) {
+  if (!store.shopData[shop.id]) {
+    store.shopData[shop.id] = {
+      items: [],
+      bills: [],
+      returns: [],
+      held: [],
+      buys: [],
+      pays: [],
+      set: {
+        shop: shop.shop_name,
+        phone: shop.owner_phone,
+        upi: '',
+        pal: 'केसरी',
+        lang: 'hi',
+        sound: true,
+        pin: ''
+      },
+      seq: 1,
+      retSeq: 1
+    };
+  }
+  return store.shopData[shop.id];
 }
 
-function getSessionFromReq(req) {
-  const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const token = bearerToken || String(req.headers['x-session-token'] || '').trim();
+function getSession(req) {
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : String(req.headers['x-session-token'] || '').trim();
   if (!token) return null;
-
-  const sess = memoryStore.sessions[token];
+  const sess = store.sessions[token];
   if (!sess) return null;
-
   if (sess.loginDateKey !== todayKey()) {
-    delete memoryStore.sessions[token];
+    delete store.sessions[token];
     return null;
   }
   return { token, ...sess };
 }
 
 function requireAuth(req, res, next) {
-  const sess = getSessionFromReq(req);
+  const sess = getSession(req);
   if (!sess) {
-    return res.status(401).json({
-      error: 'Unauthorized or daily 12:00 AM session expired. Please login again.',
-      code: 'SESSION_EXPIRED'
-    });
+    return res.status(401).json({ error: 'Session expired at 12:00 AM. Please login again.', code: 'SESSION_EXPIRED' });
   }
   req.userSession = sess;
   next();
 }
 
-function defaultItemsForShop(shopId) {
-  return [
-    {
-      id: `item-necklace-${shopId}`,
-      shop_id: shopId,
-      name: 'Necklace',
-      selling_price: 1499,
-      cost_price: 950,
-      stock: 18,
-      low_stock_alert: 3
-    },
-    {
-      id: `item-bangles-${shopId}`,
-      shop_id: shopId,
-      name: 'Designer Bangles',
-      selling_price: 799,
-      cost_price: 500,
-      stock: 24,
-      low_stock_alert: 5
-    },
-    {
-      id: `item-earrings-${shopId}`,
-      shop_id: shopId,
-      name: 'Jhumka Earrings',
-      selling_price: 549,
-      cost_price: 320,
-      stock: 30,
-      low_stock_alert: 5
-    }
-  ];
-}
-
-async function seedDefaultItemsIfNeeded(shopId) {
-  const existingMem = memoryStore.items.filter((i) => i.shop_id === shopId);
-  if (existingMem.length === 0) {
-    memoryStore.items.push(...defaultItemsForShop(shopId));
-  }
-
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('items')
-        .select('id')
-        .eq('shop_id', shopId)
-        .limit(1);
-      if (!error && Array.isArray(data) && data.length === 0) {
-        const rows = defaultItemsForShop(shopId).map((i) => ({
-          shop_id: shopId,
-          name: i.name,
-          selling_price: i.selling_price,
-          cost_price: i.cost_price,
-          stock: i.stock,
-          low_stock_alert: i.low_stock_alert
-        }));
-        await supabase.from('items').insert(rows);
-      }
-    } catch {
-      // Fallback to memory store if DB table or UUID format differs
-    }
-  }
-}
-
 app.get('/', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'meri-dukaan-backend',
-    endpoints: [
-      'GET /api/health',
-      'POST /api/auth/register',
-      'POST /api/auth/otp',
-      'POST /api/auth/login',
-      'POST /api/auth/staff/invite',
-      'POST /api/auth/staff/register',
-      'GET /api/bootstrap',
-      'GET /api/items',
-      'POST /api/items',
-      'GET /api/bills',
-      'POST /api/bills',
-      'GET /api/staff'
-    ]
-  });
+  res.json({ status: 'ok', service: 'meri-dukaan-backend', version: '2.0.0' });
 });
 
-app.get('/api/health', async (req, res) => {
-  let dbStatus = 'memory-fallback';
-  if (supabase) {
-    try {
-      const { error } = await supabase.from('shops').select('id').limit(1);
-      dbStatus = error ? 'connected-check-warning' : 'supabase-connected';
-    } catch {
-      dbStatus = 'supabase-error-fallback';
-    }
-  }
-  res.json({
-    status: 'ok',
-    service: 'meri-dukaan-backend',
-    date: todayKey(),
-    database: dbStatus,
-    timestamp: new Date().toISOString()
-  });
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', date: todayKey(), timestamp: new Date().toISOString() });
 });
 
-app.post('/api/auth/register', async (req, res) => {
-  try {
-    const shopName = String(req.body?.shop_name || req.body?.shopName || '').trim();
-    const phone = normPhone(req.body?.phone || req.body?.mobile);
-    const password = String(req.body?.password || '').trim();
+app.post('/api/auth/register', (req, res) => {
+  const shopName = String(req.body?.shop_name || '').trim();
+  const phone = normPhone(req.body?.phone);
+  const password = String(req.body?.password || '').trim();
 
-    if (!shopName) {
-      return res.status(400).json({ error: 'Shop name is required' });
-    }
-    if (phone.length !== 10) {
-      return res.status(400).json({ error: 'Valid 10-digit mobile number is required' });
-    }
-    if (password.length < 4) {
-      return res.status(400).json({ error: 'Password must be at least 4 characters' });
-    }
+  if (!shopName) return res.status(400).json({ error: 'दुकान का नाम डालें' });
+  if (phone.length !== 10) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
+  if (password.length < 4) return res.status(400).json({ error: 'पासवर्ड कम से कम 4 अक्षर का रखें' });
 
-    const dupPhone = memoryStore.shops.find((s) => normPhone(s.owner_phone) === phone);
-    if (dupPhone) {
-      return res.status(409).json({ error: 'Mobile number already registered' });
-    }
-
-    const dupName = memoryStore.shops.find(
-      (s) => String(s.shop_name || '').trim().toLowerCase() === shopName.toLowerCase()
-    );
-    if (dupName) {
-      return res.status(409).json({ error: 'Shop name already registered' });
-    }
-
-    const shopId = `shop_${crypto.randomBytes(6).toString('hex')}`;
-    const newShop = {
-      id: shopId,
-      shop_name: shopName,
-      owner_phone: phone,
-      password_hash: hashPassword(password),
-      created_at: new Date().toISOString()
-    };
-
-    memoryStore.shops.push(newShop);
-    await seedDefaultItemsIfNeeded(shopId);
-
-    if (supabase) {
-      try {
-        await supabase.from('shops').insert({
-          shop_name: shopName,
-          phone: phone,
-          owner_pin: password
-        });
-      } catch {
-        // Keep in-memory shop active even if owner_id constraint requires auth user
-      }
-    }
-
-    res.status(201).json({
-      message: 'Shop registered successfully',
-      shop: {
-        id: newShop.id,
-        shop_name: newShop.shop_name,
-        owner_phone: newShop.owner_phone
-      }
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message || 'Registration failed' });
+  if (store.shops.some((s) => normPhone(s.owner_phone) === phone)) {
+    return res.status(409).json({ error: 'यह मोबाइल नंबर पहले से रजिस्टर्ड है' });
   }
+  if (store.shops.some((s) => s.shop_name.toLowerCase() === shopName.toLowerCase())) {
+    return res.status(409).json({ error: 'इस नाम की दुकान पहले से रजिस्टर्ड है' });
+  }
+
+  const shop = {
+    id: `shop_${crypto.randomBytes(6).toString('hex')}`,
+    shop_name: shopName,
+    owner_phone: phone,
+    password_hash: hashPwd(password),
+    created_at: new Date().toISOString()
+  };
+  store.shops.push(shop);
+  ensureShopState(shop);
+
+  res.status(201).json({ message: 'Shop registered', shop: { id: shop.id, shop_name: shop.shop_name, owner_phone: shop.owner_phone } });
 });
 
 app.post('/api/auth/otp', (req, res) => {
-  const phone = normPhone(req.body?.phone || req.body?.mobile);
+  const phone = normPhone(req.body?.phone);
   const role = req.body?.role === 'staff' ? 'staff' : 'owner';
-
-  if (phone.length !== 10) {
-    return res.status(400).json({ error: 'Valid 10-digit mobile number is required' });
-  }
+  if (phone.length !== 10) return res.status(400).json({ error: '10 अंकों का मोबाइल नंबर डालें' });
 
   if (role === 'owner') {
-    const shop = memoryStore.shops.find((s) => normPhone(s.owner_phone) === phone);
-    if (!shop) {
-      return res.status(404).json({ error: 'Owner mobile number not registered' });
+    if (!store.shops.some((s) => normPhone(s.owner_phone) === phone)) {
+      return res.status(404).json({ error: 'यह मालिक मोबाइल नंबर रजिस्टर्ड नहीं है' });
     }
   } else {
-    const staffUser = memoryStore.staff.find(
-      (st) => normPhone(st.phone) === phone && st.active !== false
-    );
-    if (!staffUser) {
-      return res.status(404).json({ error: 'Active staff mobile number not found' });
+    if (!store.staff.some((st) => normPhone(st.phone) === phone && st.active !== false)) {
+      return res.status(404).json({ error: 'यह स्टाफ मोबाइल नंबर रजिस्टर्ड नहीं है' });
     }
   }
 
   const otp = String(Math.floor(100000 + Math.random() * 900000));
-  memoryStore.sessions[`otp_${role}_${phone}`] = {
-    otp,
-    expiresAt: Date.now() + 5 * 60 * 1000
-  };
-
-  res.json({
-    message: 'OTP sent successfully',
-    otp
-  });
+  store.sessions[`otp_${role}_${phone}`] = { otp, expiresAt: Date.now() + 5 * 60 * 1000 };
+  res.json({ message: 'OTP sent', otp });
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const phone = normPhone(req.body?.phone || req.body?.mobile);
+  const phone = normPhone(req.body?.phone);
   const role = req.body?.role === 'staff' ? 'staff' : 'owner';
   const method = req.body?.method === 'otp' ? 'otp' : 'password';
   const password = String(req.body?.password || '').trim();
   const otpInput = String(req.body?.otp || '').trim();
 
-  if (phone.length !== 10) {
-    return res.status(400).json({ error: 'Valid 10-digit mobile number is required' });
-  }
+  if (phone.length !== 10) return res.status(400).json({ error: '10 अंकों का मोबाइल नंबर डालें' });
 
   if (role === 'owner') {
-    const shop = memoryStore.shops.find((s) => normPhone(s.owner_phone) === phone);
-    if (!shop) {
-      return res.status(401).json({ error: 'Owner not found for this mobile number' });
-    }
+    const shop = store.shops.find((s) => normPhone(s.owner_phone) === phone);
+    if (!shop) return res.status(401).json({ error: 'यह मोबाइल नंबर रजिस्टर्ड नहीं है' });
 
     if (method === 'password') {
-      if (shop.password_hash !== hashPassword(password)) {
-        return res.status(401).json({ error: 'Invalid owner password' });
-      }
+      if (shop.password_hash !== hashPwd(password)) return res.status(401).json({ error: 'गलत पासवर्ड' });
     } else {
-      const otpRec = memoryStore.sessions[`otp_owner_${phone}`];
-      if (!otpRec || Date.now() > otpRec.expiresAt || otpRec.otp !== otpInput) {
-        return res.status(401).json({ error: 'Invalid or expired OTP' });
-      }
-      delete memoryStore.sessions[`otp_owner_${phone}`];
+      const rec = store.sessions[`otp_owner_${phone}`];
+      if (!rec || Date.now() > rec.expiresAt || rec.otp !== otpInput) return res.status(401).json({ error: 'गलत या एक्सपायर्ड OTP' });
+      delete store.sessions[`otp_owner_${phone}`];
     }
 
-    const token = createToken();
-    const sessionObj = {
+    ensureShopState(shop);
+    const token = crypto.randomBytes(24).toString('hex');
+    const session = {
       role: 'owner',
-      userName: 'Owner',
+      userName: 'मालिक',
       phone: shop.owner_phone,
       shopId: shop.id,
       shopName: shop.shop_name,
-      permissions: {
-        canBill: true,
-        canViewItems: true,
-        canManageItems: true,
-        canViewSummary: true,
-        canManageStaff: true
-      },
-      loginDateKey: todayKey(),
-      loginAt: new Date().toISOString()
+      perm: { sell: 1, viewStock: 1, editStock: 1, buy: 1, viewKhata: 1, addUdhar: 1, collect: 1, sendKhata: 1, disc: 1, report: 1 },
+      maxDisc: 100,
+      loginDateKey: todayKey()
     };
-    memoryStore.sessions[token] = sessionObj;
-
-    return res.json({
-      token,
-      session: sessionObj
-    });
+    store.sessions[token] = session;
+    return res.json({ token, session });
   }
 
-  const staffUser = memoryStore.staff.find(
-    (st) => normPhone(st.phone) === phone && st.active !== false
-  );
-  if (!staffUser) {
-    return res.status(401).json({ error: 'Staff account not found or inactive' });
-  }
-
-  const shop = memoryStore.shops.find((s) => s.id === staffUser.shop_id);
-  if (!shop) {
-    return res.status(404).json({ error: 'Associated shop not found' });
-  }
+  const st = store.staff.find((x) => normPhone(x.phone) === phone && x.active !== false);
+  if (!st) return res.status(401).json({ error: 'स्टाफ अकाउंट नहीं मिला' });
+  const shop = store.shops.find((s) => s.id === st.shop_id);
+  if (!shop) return res.status(404).json({ error: 'दुकान नहीं मिली' });
 
   if (method === 'password') {
-    if (staffUser.password_hash !== hashPassword(password)) {
-      return res.status(401).json({ error: 'Invalid staff password' });
-    }
+    if (st.password_hash !== hashPwd(password)) return res.status(401).json({ error: 'गलत पासवर्ड' });
   } else {
-    const otpRec = memoryStore.sessions[`otp_staff_${phone}`];
-    if (!otpRec || Date.now() > otpRec.expiresAt || otpRec.otp !== otpInput) {
-      return res.status(401).json({ error: 'Invalid or expired OTP' });
-    }
-    delete memoryStore.sessions[`otp_staff_${phone}`];
+    const rec = store.sessions[`otp_staff_${phone}`];
+    if (!rec || Date.now() > rec.expiresAt || rec.otp !== otpInput) return res.status(401).json({ error: 'गलत या एक्सपायर्ड OTP' });
+    delete store.sessions[`otp_staff_${phone}`];
   }
 
-  const token = createToken();
-  const sessionObj = {
+  ensureShopState(shop);
+  const token = crypto.randomBytes(24).toString('hex');
+  const session = {
     role: 'staff',
-    userName: staffUser.name,
-    phone: staffUser.phone,
+    userName: st.name,
+    phone: st.phone,
     shopId: shop.id,
     shopName: shop.shop_name,
-    permissions: staffUser.permissions,
-    loginDateKey: todayKey(),
-    loginAt: new Date().toISOString()
+    perm: st.perm,
+    maxDisc: st.maxDisc ?? 5,
+    loginDateKey: todayKey()
   };
-  memoryStore.sessions[token] = sessionObj;
-
-  return res.json({
-    token,
-    session: sessionObj
-  });
+  store.sessions[token] = session;
+  res.json({ token, session });
 });
 
 app.post('/api/auth/staff/invite', requireAuth, (req, res) => {
-  const { shopId, permissions, role } = req.userSession;
-  if (role !== 'owner' && !permissions?.canManageStaff) {
-    return res.status(403).json({ error: 'No permission to invite staff' });
-  }
+  const { shopId, role } = req.userSession;
+  if (role !== 'owner') return res.status(403).json({ error: 'केवल मालिक स्टाफ इन्वाइट कर सकता है' });
 
-  const staffName = String(req.body?.name || req.body?.staffName || '').trim();
-  const staffPhone = normPhone(req.body?.phone || req.body?.staffPhone);
-  const perms = {
-    canBill: Boolean(req.body?.permissions?.canBill ?? true),
-    canViewItems: Boolean(req.body?.permissions?.canViewItems ?? true),
-    canManageItems: Boolean(req.body?.permissions?.canManageItems ?? false),
-    canViewSummary: Boolean(req.body?.permissions?.canViewSummary ?? false),
-    canManageStaff: Boolean(req.body?.permissions?.canManageStaff ?? false)
-  };
+  const name = String(req.body?.name || '').trim();
+  const phone = normPhone(req.body?.phone);
+  if (!name || phone.length !== 10) return res.status(400).json({ error: 'स्टाफ का नाम और 10 अंकों का मोबाइल डालें' });
 
-  if (!staffName) {
-    return res.status(400).json({ error: 'Staff name is required' });
-  }
-  if (staffPhone.length !== 10) {
-    return res.status(400).json({ error: 'Valid 10-digit staff mobile number is required' });
-  }
-
-  const code = `INV-${shopId.slice(-6).toUpperCase()}-${staffPhone}-${Math.floor(100 + Math.random() * 900)}`;
+  const code = `INV-${shopId.slice(-5).toUpperCase()}-${phone}-${Math.floor(100 + Math.random() * 900)}`;
   const invite = {
     code,
     shop_id: shopId,
-    staff_name: staffName,
-    staff_phone: staffPhone,
-    permissions: perms,
-    used: false,
-    created_at: new Date().toISOString()
+    name,
+    phone,
+    perm: req.body?.perm || { sell: 1, viewStock: 1, editStock: 0, buy: 0, viewKhata: 1, addUdhar: 1, collect: 0, sendKhata: 1, disc: 1, report: 0 },
+    maxDisc: Number(req.body?.maxDisc ?? 5),
+    used: false
   };
-
-  memoryStore.invites.unshift(invite);
-
-  res.status(201).json({
-    invite,
-    inviteCode: code
-  });
+  store.invites.unshift(invite);
+  res.status(201).json({ inviteCode: code, invite });
 });
 
 app.post('/api/auth/staff/register', (req, res) => {
-  const code = String(req.body?.inviteCode || req.body?.code || '').trim();
+  const code = String(req.body?.inviteCode || '').trim();
   const password = String(req.body?.password || '').trim();
+  if (!code || password.length < 4) return res.status(400).json({ error: 'सही इन्वाइट कोड और पासवर्ड डालें' });
 
-  if (!code) {
-    return res.status(400).json({ error: 'Invite code is required' });
-  }
-  if (password.length < 4) {
-    return res.status(400).json({ error: 'Password must be at least 4 characters' });
-  }
+  const inv = store.invites.find((i) => i.code === code);
+  if (!inv) return res.status(404).json({ error: 'गलत इन्वाइट कोड' });
+  if (inv.used) return res.status(409).json({ error: 'यह इन्वाइट कोड पहले ही उपयोग हो चुका है' });
 
-  const invite = memoryStore.invites.find((i) => i.code === code);
-  if (!invite) {
-    return res.status(404).json({ error: 'Invalid invite code' });
-  }
-  if (invite.used) {
-    return res.status(409).json({ error: 'Invite code already used' });
-  }
-
-  const existingStaff = memoryStore.staff.find(
-    (st) => st.shop_id === invite.shop_id && normPhone(st.phone) === normPhone(invite.staff_phone)
-  );
-  if (existingStaff) {
-    return res.status(409).json({ error: 'Staff already registered in this shop' });
-  }
-
-  const staffMember = {
-    id: `staff_${crypto.randomBytes(6).toString('hex')}`,
-    shop_id: invite.shop_id,
-    name: invite.staff_name,
-    phone: invite.staff_phone,
-    password_hash: hashPassword(password),
-    permissions: invite.permissions,
-    active: true,
-    joined_at: new Date().toISOString()
+  const member = {
+    id: `staff_${crypto.randomBytes(5).toString('hex')}`,
+    shop_id: inv.shop_id,
+    name: inv.name,
+    phone: inv.phone,
+    password_hash: hashPwd(password),
+    perm: inv.perm,
+    maxDisc: inv.maxDisc,
+    active: true
   };
-
-  memoryStore.staff.unshift(staffMember);
-  invite.used = true;
-
-  res.status(201).json({
-    message: 'Staff registered successfully',
-    staff: {
-      id: staffMember.id,
-      name: staffMember.name,
-      phone: staffMember.phone,
-      permissions: staffMember.permissions
-    }
-  });
+  store.staff.unshift(member);
+  inv.used = true;
+  res.status(201).json({ message: 'Staff registered' });
 });
 
-app.get('/api/bootstrap', requireAuth, async (req, res) => {
-  const { shopId, shopName, role, userName, phone, permissions } = req.userSession;
-  await seedDefaultItemsIfNeeded(shopId);
-
-  const shopItems = memoryStore.items.filter((i) => i.shop_id === shopId);
-  const shopBills = memoryStore.bills.filter((b) => b.shop_id === shopId);
-  const shopStaff = memoryStore.staff.filter((s) => s.shop_id === shopId);
-
-  res.json({
-    session: { role, userName, phone, permissions, loginDateKey: todayKey() },
-    shop: { id: shopId, shop_name: shopName },
-    items: shopItems,
-    bills: shopBills,
-    staff: shopStaff
-  });
+app.get('/api/state', requireAuth, (req, res) => {
+  const { shopId, shopName, phone } = req.userSession;
+  const shop = store.shops.find((s) => s.id === shopId) || { id: shopId, shop_name: shopName, owner_phone: phone };
+  const state = ensureShopState(shop);
+  const staffList = store.staff.filter((s) => s.shop_id === shopId).map(({ password_hash, ...rest }) => rest);
+  res.json({ session: req.userSession, state, staff: staffList });
 });
 
-app.get('/api/items', requireAuth, async (req, res) => {
-  const { shopId } = req.userSession;
-  await seedDefaultItemsIfNeeded(shopId);
-  const items = memoryStore.items.filter((i) => i.shop_id === shopId);
-  res.json({ items });
-});
+app.put('/api/state', requireAuth, (req, res) => {
+  const { shopId, shopName, phone } = req.userSession;
+  const shop = store.shops.find((s) => s.id === shopId) || { id: shopId, shop_name: shopName, owner_phone: phone };
+  const cur = ensureShopState(shop);
+  const incoming = req.body?.state || {};
 
-app.post('/api/items', requireAuth, (req, res) => {
-  const { shopId, role, permissions } = req.userSession;
-  if (role !== 'owner' && !permissions?.canManageItems) {
-    return res.status(403).json({ error: 'No permission to add items' });
-  }
-
-  const name = String(req.body?.name || '').trim();
-  const sellingPrice = Number(req.body?.selling_price ?? req.body?.price ?? 0);
-  const stock = Number(req.body?.stock ?? 0);
-
-  if (!name || sellingPrice <= 0) {
-    return res.status(400).json({ error: 'Valid item name and price are required' });
-  }
-
-  const newItem = {
-    id: `item_${crypto.randomBytes(6).toString('hex')}`,
-    shop_id: shopId,
-    name,
-    selling_price: sellingPrice,
-    stock
+  store.shopData[shopId] = {
+    items: Array.isArray(incoming.items) ? incoming.items : cur.items,
+    bills: Array.isArray(incoming.bills) ? incoming.bills : cur.bills,
+    returns: Array.isArray(incoming.returns) ? incoming.returns : cur.returns,
+    held: Array.isArray(incoming.held) ? incoming.held : cur.held,
+    buys: Array.isArray(incoming.buys) ? incoming.buys : cur.buys,
+    pays: Array.isArray(incoming.pays) ? incoming.pays : cur.pays,
+    set: incoming.set ? { ...cur.set, ...incoming.set } : cur.set,
+    seq: Number(incoming.seq || cur.seq || 1),
+    retSeq: Number(incoming.retSeq || cur.retSeq || 1)
   };
-
-  memoryStore.items.unshift(newItem);
-  res.status(201).json({ item: newItem });
+  res.json({ ok: true });
 });
 
-app.get('/api/bills', requireAuth, (req, res) => {
-  const { shopId } = req.userSession;
-  const bills = memoryStore.bills.filter((b) => b.shop_id === shopId);
-  res.json({ bills });
+app.delete('/api/staff/:id', requireAuth, (req, res) => {
+  const { shopId, role } = req.userSession;
+  if (role !== 'owner') return res.status(403).json({ error: 'केवल मालिक स्टाफ हटा सकता है' });
+  store.staff = store.staff.filter((s) => !(s.shop_id === shopId && s.id === req.params.id));
+  res.json({ ok: true });
 });
 
-app.post('/api/bills', requireAuth, (req, res) => {
-  const { shopId, role, userName, permissions } = req.userSession;
-  if (role !== 'owner' && !permissions?.canBill) {
-    return res.status(403).json({ error: 'No permission to create bills' });
-  }
-
-  const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
-  if (lines.length === 0) {
-    return res.status(400).json({ error: 'Bill lines cannot be empty' });
-  }
-
-  const existingBills = memoryStore.bills.filter((b) => b.shop_id === shopId);
-  const billNo = existingBills.length + 1;
-
-  const bill = {
-    id: `bill_${crypto.randomBytes(6).toString('hex')}`,
-    shop_id: shopId,
-    bill_no: billNo,
-    lines,
-    sub_total: Number(req.body?.sub_total ?? 0),
-    discount: Number(req.body?.discount ?? 0),
-    total: Number(req.body?.total ?? 0),
-    paid: Number(req.body?.paid ?? req.body?.total ?? 0),
-    customer_name: String(req.body?.customer_name || 'Walk-in Customer').trim(),
-    customer_phone: String(req.body?.customer_phone || '').trim(),
-    payment_mode: String(req.body?.payment_mode || 'Cash').trim(),
-    created_by: `${userName} (${role})`,
-    created_at: new Date().toISOString()
-  };
-
-  memoryStore.bills.unshift(bill);
-  res.status(201).json({ bill });
-});
-
-app.get('/api/staff', requireAuth, (req, res) => {
-  const { shopId, role, permissions } = req.userSession;
-  if (role !== 'owner' && !permissions?.canManageStaff) {
-    return res.status(403).json({ error: 'No permission to view staff' });
-  }
-  const staff = memoryStore.staff
-    .filter((s) => s.shop_id === shopId)
-    .map(({ password_hash, ...rest }) => rest);
-  res.json({ staff });
-});
-
-app.use((req, res) => {
-  res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}` });
-});
-
-app.listen(PORT, () => {
-  console.log(`Meri Dukaan Backend API listening on port ${PORT}`);
-});
+app.listen(PORT, () => console.log(`Meri Dukaan Backend v2 running on ${PORT}`));
