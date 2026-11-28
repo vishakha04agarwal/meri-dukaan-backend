@@ -4,38 +4,35 @@ import pg from 'pg';
 import crypto from 'crypto';
 
 const { Pool } = pg;
-
 const app = express();
 const PORT = Number(process.env.PORT || 10000);
 const DATABASE_URL = process.env.DATABASE_URL || '';
 
 const pool = DATABASE_URL
-  ? new Pool({
-      connectionString: DATABASE_URL,
-      ssl: { rejectUnauthorized: false }
-    })
+  ? new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } })
   : null;
 
 const memoryDb = {
   shops: [],
+  sessions: new Map(),
   staff_members: [],
   staff_invites: [],
   items: [],
   bills: [],
-  otps: new Map(),
-  tokens: new Map()
+  returns: [],
+  buys: [],
+  pays: [],
+  otps: new Map()
 };
 
 const DEFAULT_PERMISSIONS = {
-  canBill: true,
-  canViewItems: true,
-  canManageItems: false,
-  canViewSummary: false,
-  canManageStaff: false
+  sell: true, viewStock: true, editStock: false, buy: false,
+  viewKhata: true, addUdhar: true, collect: false, sendKhata: true,
+  disc: true, report: false
 };
 
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 function normalizePhone(raw) {
   return String(raw || '').replace(/\D/g, '').slice(-10);
@@ -57,48 +54,57 @@ async function initDatabase() {
       shop_name TEXT NOT NULL UNIQUE,
       owner_phone TEXT NOT NULL UNIQUE,
       owner_password TEXT NOT NULL,
+      upi_id TEXT DEFAULT '',
+      owner_pin TEXT DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      session_data JSONB NOT NULL,
+      login_date_key TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     CREATE TABLE IF NOT EXISTS staff_members (
       id TEXT PRIMARY KEY,
       shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       phone TEXT NOT NULL,
       password TEXT NOT NULL,
-      permissions JSONB NOT NULL DEFAULT '{"canBill":true,"canViewItems":true,"canManageItems":false,"canViewSummary":false,"canManageStaff":false}'::jsonb,
+      permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+      max_disc NUMERIC(6, 2) DEFAULT 5,
       active BOOLEAN NOT NULL DEFAULT TRUE,
       joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       UNIQUE (shop_id, phone)
     );
-
     CREATE TABLE IF NOT EXISTS staff_invites (
       code TEXT PRIMARY KEY,
       shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
       staff_name TEXT NOT NULL,
       staff_phone TEXT NOT NULL,
-      permissions JSONB NOT NULL DEFAULT '{"canBill":true,"canViewItems":true,"canManageItems":false,"canViewSummary":false,"canManageStaff":false}'::jsonb,
+      permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
       used BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
     CREATE TABLE IF NOT EXISTS items (
       id TEXT PRIMARY KEY,
       shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
-      selling_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
-      stock INTEGER NOT NULL DEFAULT 0,
+      barcode TEXT DEFAULT '',
+      price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      stock NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      low NUMERIC(12, 2) NOT NULL DEFAULT 5,
+      variants JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
     CREATE TABLE IF NOT EXISTS bills (
       id TEXT PRIMARY KEY,
       shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
       bill_no INTEGER NOT NULL DEFAULT 1,
-      customer_name TEXT NOT NULL DEFAULT 'Walk-in Customer',
+      customer_name TEXT NOT NULL DEFAULT '',
       customer_phone TEXT NOT NULL DEFAULT '',
-      payment_mode TEXT NOT NULL DEFAULT 'Cash',
-      created_by TEXT NOT NULL DEFAULT 'Owner',
+      payment_mode TEXT NOT NULL DEFAULT 'नकद',
+      created_by TEXT NOT NULL DEFAULT 'मालिक',
       lines JSONB NOT NULL DEFAULT '[]'::jsonb,
       sub_total NUMERIC(12, 2) NOT NULL DEFAULT 0,
       discount NUMERIC(12, 2) NOT NULL DEFAULT 0,
@@ -106,12 +112,55 @@ async function initDatabase() {
       paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS returns_exchanges (
+      id TEXT PRIMARY KEY,
+      shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+      return_no TEXT NOT NULL,
+      orig_bill_no INTEGER NOT NULL,
+      customer_name TEXT DEFAULT '',
+      customer_phone TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      returned_lines JSONB NOT NULL DEFAULT '[]'::jsonb,
+      exchange_lines JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ret_credit NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      ex_total NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      net_diff NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS purchases (
+      id TEXT PRIMARY KEY,
+      shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+      item_id TEXT,
+      item_name TEXT NOT NULL,
+      var_label TEXT DEFAULT '',
+      qty NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      agency_name TEXT DEFAULT '',
+      contact_person TEXT DEFAULT '',
+      contact_phone TEXT DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS khata_payments (
+      id TEXT PRIMARY KEY,
+      shop_id TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+      party_key TEXT NOT NULL,
+      amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
 }
 
-function issueSessionToken(sessionPayload) {
+async function issueSessionToken(sessionPayload) {
   const token = crypto.randomBytes(24).toString('hex');
-  memoryDb.tokens.set(token, sessionPayload);
+  const today = getTodayDateKey();
+  if (pool) {
+    await pool.query(
+      'INSERT INTO sessions (token, session_data, login_date_key) VALUES ($1, $2::jsonb, $3)',
+      [token, JSON.stringify(sessionPayload), today]
+    );
+  } else {
+    memoryDb.sessions.set(token, { session_data: sessionPayload, login_date_key: today });
+  }
   return token;
 }
 
@@ -119,30 +168,34 @@ async function resolveSessionFromReq(req) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) return null;
-  const sess = memoryDb.tokens.get(token);
-  if (!sess) return null;
-  if (sess.loginDateKey !== getTodayDateKey()) {
-    memoryDb.tokens.delete(token);
+  const today = getTodayDateKey();
+
+  if (pool) {
+    const res = await pool.query('SELECT session_data, login_date_key FROM sessions WHERE token = $1 LIMIT 1', [token]);
+    const row = res.rows[0];
+    if (!row) return null;
+    if (row.login_date_key !== today) {
+      await pool.query('DELETE FROM sessions WHERE token = $1', [token]);
+      return null;
+    }
+    return row.session_data;
+  }
+
+  const entry = memoryDb.sessions.get(token);
+  if (!entry) return null;
+  if (entry.login_date_key !== today) {
+    memoryDb.sessions.delete(token);
     return null;
   }
-  return sess;
+  return entry.session_data;
 }
 
 app.get('/api/health', async (_req, res) => {
   let dbConnected = false;
   if (pool) {
-    try {
-      await pool.query('SELECT 1');
-      dbConnected = true;
-    } catch {
-      dbConnected = false;
-    }
+    try { await pool.query('SELECT 1'); dbConnected = true; } catch { dbConnected = false; }
   }
-  res.json({
-    status: 'ok',
-    dbConnected,
-    mode: pool ? 'postgresql' : 'memory'
-  });
+  res.json({ status: 'ok', dbConnected, mode: pool ? 'postgresql' : 'memory' });
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -150,52 +203,26 @@ app.post('/api/auth/register', async (req, res) => {
     const shopName = String(req.body.shop_name || req.body.shopName || '').trim();
     const phone = normalizePhone(req.body.phone);
     const password = String(req.body.password || '').trim();
+    const upiId = String(req.body.upi_id || '').trim();
 
-    if (!shopName) {
-      return res.status(400).json({ error: 'Shop name is required' });
-    }
-    if (phone.length !== 10) {
-      return res.status(400).json({ error: 'Valid 10-digit phone is required' });
-    }
-    if (password.length < 4) {
-      return res.status(400).json({ error: 'Password must be at least 4 characters' });
-    }
+    if (shopName.length < 2) return res.status(400).json({ error: 'दुकान का नाम कम से कम 2 अक्षर का होना चाहिए' });
+    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
+    if (password.length < 4) return res.status(400).json({ error: 'पासवर्ड कम से कम 4 अक्षर का होना चाहिए' });
 
+    const shopId = `shop-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     if (pool) {
-      const dup = await pool.query(
-        'SELECT id FROM shops WHERE LOWER(shop_name) = LOWER($1) OR owner_phone = $2 LIMIT 1',
-        [shopName, phone]
-      );
-      if (dup.rows.length > 0) {
-        return res.status(409).json({ error: 'Shop name or mobile number already registered' });
-      }
-
-      const shopId = `shop-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-      await pool.query(
-        'INSERT INTO shops (id, shop_name, owner_phone, owner_password) VALUES ($1, $2, $3, $4)',
-        [shopId, shopName, phone, password]
-      );
-
-      return res.status(201).json({
-        shop: { id: shopId, shopName, ownerPhone: phone }
-      });
+      const dup = await pool.query('SELECT id FROM shops WHERE LOWER(shop_name) = LOWER($1) OR owner_phone = $2 LIMIT 1', [shopName, phone]);
+      if (dup.rows.length > 0) return res.status(409).json({ error: 'यह दुकान या मोबाइल नंबर पहले से रजिस्टर है' });
+      await pool.query('INSERT INTO shops (id, shop_name, owner_phone, owner_password, upi_id) VALUES ($1, $2, $3, $4, $5)', [shopId, shopName, phone, password, upiId]);
     } else {
-      const dup = memoryDb.shops.find(
-        (s) => s.shop_name.toLowerCase() === shopName.toLowerCase() || s.owner_phone === phone
-      );
-      if (dup) {
-        return res.status(409).json({ error: 'Shop name or mobile number already registered' });
-      }
-      const shopId = `shop-${Date.now()}`;
-      memoryDb.shops.push({ id: shopId, shop_name: shopName, owner_phone: phone, owner_password: password });
-
-      return res.status(201).json({
-        shop: { id: shopId, shopName, ownerPhone: phone }
-      });
+      const dup = memoryDb.shops.find(s => s.shop_name.toLowerCase() === shopName.toLowerCase() || s.owner_phone === phone);
+      if (dup) return res.status(409).json({ error: 'यह दुकान या मोबाइल नंबर पहले से रजिस्टर है' });
+      memoryDb.shops.push({ id: shopId, shop_name: shopName, owner_phone: phone, owner_password: password, upi_id: upiId });
     }
+    return res.status(201).json({ shop: { id: shopId, shopName, ownerPhone: phone, upiId } });
   } catch (err) {
     console.error('Register error:', err);
-    return res.status(500).json({ error: 'Failed to register shop' });
+    return res.status(500).json({ error: 'रजिस्ट्रेशन में समस्या आई' });
   }
 });
 
@@ -203,50 +230,28 @@ app.post('/api/auth/otp', async (req, res) => {
   try {
     const phone = normalizePhone(req.body.phone);
     const role = req.body.role === 'staff' ? 'staff' : 'owner';
-
-    if (phone.length !== 10) {
-      return res.status(400).json({ error: 'Valid 10-digit phone is required' });
-    }
+    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
 
     if (role === 'owner') {
       if (pool) {
         const found = await pool.query('SELECT id FROM shops WHERE owner_phone = $1 LIMIT 1', [phone]);
-        if (found.rows.length === 0) {
-          return res.status(404).json({ error: 'Owner mobile number not registered' });
-        }
-      } else {
-        const found = memoryDb.shops.find((s) => s.owner_phone === phone);
-        if (!found) {
-          return res.status(404).json({ error: 'Owner mobile number not registered' });
-        }
+        if (!found.rows.length) return res.status(404).json({ error: 'यह मालिक नंबर रजिस्टर नहीं है' });
+      } else if (!memoryDb.shops.some(s => s.owner_phone === phone)) {
+        return res.status(404).json({ error: 'यह मालिक नंबर रजिस्टर नहीं है' });
       }
-    } else {
-      if (pool) {
-        const found = await pool.query(
-          'SELECT id FROM staff_members WHERE phone = $1 AND active = TRUE LIMIT 1',
-          [phone]
-        );
-        if (found.rows.length === 0) {
-          return res.status(404).json({ error: 'Active staff mobile number not found' });
-        }
-      } else {
-        const found = memoryDb.staff_members.find((s) => s.phone === phone && s.active !== false);
-        if (!found) {
-          return res.status(404).json({ error: 'Active staff mobile number not found' });
-        }
-      }
+    } else if (pool) {
+      const found = await pool.query('SELECT id FROM staff_members WHERE phone = $1 AND active = TRUE LIMIT 1', [phone]);
+      if (!found.rows.length) return res.status(404).json({ error: 'यह स्टाफ नंबर एक्टिव नहीं है' });
+    } else if (!memoryDb.staff_members.some(s => s.phone === phone && s.active !== false)) {
+      return res.status(404).json({ error: 'यह स्टाफ नंबर एक्टिव नहीं है' });
     }
 
     const otp = String(Math.floor(100000 + Math.random() * 900000));
-    memoryDb.otps.set(`${role}:${phone}`, {
-      otp,
-      expiresAt: Date.now() + 5 * 60 * 1000
-    });
-
+    memoryDb.otps.set(`${role}:${phone}`, { otp, expiresAt: Date.now() + 5 * 60 * 1000 });
     return res.json({ ok: true, otp });
   } catch (err) {
     console.error('OTP error:', err);
-    return res.status(500).json({ error: 'Failed to generate OTP' });
+    return res.status(500).json({ error: 'OTP भेजने में समस्या आई' });
   }
 });
 
@@ -258,16 +263,16 @@ app.post('/api/auth/login', async (req, res) => {
     const password = String(req.body.password || '');
     const otp = String(req.body.otp || '').trim();
 
-    if (phone.length !== 10) {
-      return res.status(400).json({ error: 'Valid 10-digit phone is required' });
-    }
+    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
 
     if (method === 'otp') {
       const otpEntry = memoryDb.otps.get(`${role}:${phone}`);
       if (!otpEntry || Date.now() > otpEntry.expiresAt || otpEntry.otp !== otp) {
-        return res.status(401).json({ error: 'Invalid or expired OTP' });
+        return res.status(401).json({ error: 'OTP गलत या एक्सपायर हो चुका है' });
       }
       memoryDb.otps.delete(`${role}:${phone}`);
+    } else if (!password.trim()) {
+      return res.status(400).json({ error: 'कृपया पासवर्ड डालें' });
     }
 
     if (role === 'owner') {
@@ -276,125 +281,77 @@ app.post('/api/auth/login', async (req, res) => {
         const r = await pool.query('SELECT * FROM shops WHERE owner_phone = $1 LIMIT 1', [phone]);
         shopRow = r.rows[0] || null;
       } else {
-        shopRow = memoryDb.shops.find((s) => s.owner_phone === phone) || null;
+        shopRow = memoryDb.shops.find(s => s.owner_phone === phone) || null;
       }
-
-      if (!shopRow) {
-        return res.status(404).json({ error: 'Invalid credentials or unregistered mobile number' });
-      }
-
-      if (method === 'password' && shopRow.owner_password !== password) {
-        return res.status(401).json({ error: 'Invalid password' });
-      }
+      if (!shopRow) return res.status(404).json({ error: 'मालिक खाता नहीं मिला' });
+      if (method === 'password' && shopRow.owner_password !== password) return res.status(401).json({ error: 'पासवर्ड गलत है' });
 
       const sessionObj = {
-        role: 'owner',
-        shopId: shopRow.id,
-        shopName: shopRow.shop_name,
-        phone: shopRow.owner_phone,
-        userName: 'Owner',
-        permissions: {
-          canBill: true,
-          canViewItems: true,
-          canManageItems: true,
-          canViewSummary: true,
-          canManageStaff: true
-        },
-        loginDateKey: getTodayDateKey(),
-        loginAt: new Date().toLocaleString('en-IN')
+        role: 'owner', shopId: shopRow.id, shopName: shopRow.shop_name,
+        phone: shopRow.owner_phone, upiId: shopRow.upi_id || '', userName: 'मालिक',
+        permissions: { sell: true, viewStock: true, editStock: true, buy: true, viewKhata: true, addUdhar: true, collect: true, sendKhata: true, disc: true, report: true },
+        loginDateKey: getTodayDateKey()
       };
-
-      const token = issueSessionToken(sessionObj);
-      return res.json({ token, session: sessionObj });
-    } else {
-      let staffRow = null;
-      let shopRow = null;
-
-      if (pool) {
-        const sr = await pool.query(
-          'SELECT * FROM staff_members WHERE phone = $1 AND active = TRUE LIMIT 1',
-          [phone]
-        );
-        staffRow = sr.rows[0] || null;
-        if (staffRow) {
-          const shr = await pool.query('SELECT * FROM shops WHERE id = $1 LIMIT 1', [staffRow.shop_id]);
-          shopRow = shr.rows[0] || null;
-        }
-      } else {
-        staffRow = memoryDb.staff_members.find((s) => s.phone === phone && s.active !== false) || null;
-        if (staffRow) {
-          shopRow = memoryDb.shops.find((s) => s.id === staffRow.shop_id) || null;
-        }
-      }
-
-      if (!staffRow || !shopRow) {
-        return res.status(404).json({ error: 'Invalid staff credentials' });
-      }
-
-      if (method === 'password' && staffRow.password !== password) {
-        return res.status(401).json({ error: 'Invalid staff password' });
-      }
-
-      const sessionObj = {
-        role: 'staff',
-        shopId: shopRow.id,
-        shopName: shopRow.shop_name,
-        phone: staffRow.phone,
-        userName: staffRow.name,
-        permissions: { ...DEFAULT_PERMISSIONS, ...(staffRow.permissions || {}) },
-        loginDateKey: getTodayDateKey(),
-        loginAt: new Date().toLocaleString('en-IN')
-      };
-
-      const token = issueSessionToken(sessionObj);
+      const token = await issueSessionToken(sessionObj);
       return res.json({ token, session: sessionObj });
     }
+
+    let staffRow = null, shopRow = null;
+    if (pool) {
+      const sr = await pool.query('SELECT * FROM staff_members WHERE phone = $1 AND active = TRUE LIMIT 1', [phone]);
+      staffRow = sr.rows[0] || null;
+      if (staffRow) {
+        const shr = await pool.query('SELECT * FROM shops WHERE id = $1 LIMIT 1', [staffRow.shop_id]);
+        shopRow = shr.rows[0] || null;
+      }
+    } else {
+      staffRow = memoryDb.staff_members.find(s => s.phone === phone && s.active !== false) || null;
+      if (staffRow) shopRow = memoryDb.shops.find(s => s.id === staffRow.shop_id) || null;
+    }
+
+    if (!staffRow || !shopRow) return res.status(404).json({ error: 'स्टाफ खाता नहीं मिला' });
+    if (method === 'password' && staffRow.password !== password) return res.status(401).json({ error: 'स्टाफ पासवर्ड गलत है' });
+
+    const sessionObj = {
+      role: 'staff', shopId: shopRow.id, shopName: shopRow.shop_name,
+      phone: staffRow.phone, upiId: shopRow.upi_id || '', userName: staffRow.name,
+      permissions: { ...DEFAULT_PERMISSIONS, ...(staffRow.permissions || {}) },
+      maxDisc: staffRow.max_disc ?? 5, loginDateKey: getTodayDateKey()
+    };
+    const token = await issueSessionToken(sessionObj);
+    return res.json({ token, session: sessionObj });
   } catch (err) {
     console.error('Login error:', err);
-    return res.status(500).json({ error: 'Login failed' });
+    return res.status(500).json({ error: 'लॉगिन में समस्या आई' });
   }
 });
 
 app.post('/api/auth/staff/invite', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
-    if (!sess) {
-      return res.status(401).json({ error: 'Unauthorized session' });
-    }
-    if (sess.role !== 'owner' && !sess.permissions?.canManageStaff) {
-      return res.status(403).json({ error: 'Permission denied' });
-    }
+    if (!sess) return res.status(401).json({ error: 'सेशन समाप्त हो गया है' });
+    if (sess.role !== 'owner') return res.status(403).json({ error: 'सिर्फ मालिक इनवाइट बना सकता है' });
 
     const name = String(req.body.name || '').trim();
     const phone = normalizePhone(req.body.phone);
     const permissions = { ...DEFAULT_PERMISSIONS, ...(req.body.permissions || {}) };
-
-    if (!name || phone.length !== 10) {
-      return res.status(400).json({ error: 'Staff name and 10-digit phone are required' });
+    if (name.length < 2 || !/^[6-9]\d{9}$/.test(phone)) {
+      return res.status(400).json({ error: 'स्टाफ का नाम और 10 अंकों का सही मोबाइल डालें' });
     }
 
     const inviteCode = `INV-${sess.shopId.slice(-5).toUpperCase()}-${phone}-${crypto.randomInt(100, 999)}`;
-
     if (pool) {
       await pool.query(
         'INSERT INTO staff_invites (code, shop_id, staff_name, staff_phone, permissions, used) VALUES ($1, $2, $3, $4, $5::jsonb, FALSE)',
         [inviteCode, sess.shopId, name, phone, JSON.stringify(permissions)]
       );
     } else {
-      memoryDb.staff_invites.push({
-        code: inviteCode,
-        shop_id: sess.shopId,
-        staff_name: name,
-        staff_phone: phone,
-        permissions,
-        used: false
-      });
+      memoryDb.staff_invites.push({ code: inviteCode, shop_id: sess.shopId, staff_name: name, staff_phone: phone, permissions, used: false });
     }
-
     return res.status(201).json({ inviteCode });
   } catch (err) {
     console.error('Staff invite error:', err);
-    return res.status(500).json({ error: 'Failed to create staff invite' });
+    return res.status(500).json({ error: 'इनवाइट कोड नहीं बन पाया' });
   }
 });
 
@@ -402,20 +359,15 @@ app.post('/api/auth/staff/register', async (req, res) => {
   try {
     const inviteCode = String(req.body.inviteCode || '').trim();
     const password = String(req.body.password || '').trim();
-
     if (!inviteCode || password.length < 4) {
-      return res.status(400).json({ error: 'Valid invite code and password (min 4 chars) are required' });
+      return res.status(400).json({ error: 'इनवाइट कोड और कम से कम 4 अक्षर का पासवर्ड डालें' });
     }
 
     if (pool) {
       const invRes = await pool.query('SELECT * FROM staff_invites WHERE code = $1 LIMIT 1', [inviteCode]);
       const inv = invRes.rows[0];
-      if (!inv) {
-        return res.status(404).json({ error: 'Invalid invite code' });
-      }
-      if (inv.used) {
-        return res.status(409).json({ error: 'Invite code already used' });
-      }
+      if (!inv) return res.status(404).json({ error: 'इनवाइट कोड गलत है' });
+      if (inv.used) return res.status(409).json({ error: 'यह इनवाइट कोड पहले ही इस्तेमाल हो चुका है' });
 
       const staffId = `staff-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       await pool.query(
@@ -426,64 +378,97 @@ app.post('/api/auth/staff/register', async (req, res) => {
         [staffId, inv.shop_id, inv.staff_name, inv.staff_phone, password, JSON.stringify(inv.permissions || DEFAULT_PERMISSIONS)]
       );
       await pool.query('UPDATE staff_invites SET used = TRUE WHERE code = $1', [inviteCode]);
-
-      return res.status(201).json({
-        staff: {
-          id: staffId,
-          shopId: inv.shop_id,
-          name: inv.staff_name,
-          phone: inv.staff_phone
-        }
-      });
-    } else {
-      const inv = memoryDb.staff_invites.find((x) => x.code === inviteCode);
-      if (!inv) {
-        return res.status(404).json({ error: 'Invalid invite code' });
-      }
-      if (inv.used) {
-        return res.status(409).json({ error: 'Invite code already used' });
-      }
-
-      const staffId = `staff-${Date.now()}`;
-      memoryDb.staff_members.push({
-        id: staffId,
-        shop_id: inv.shop_id,
-        name: inv.staff_name,
-        phone: inv.staff_phone,
-        password,
-        permissions: { ...DEFAULT_PERMISSIONS, ...(inv.permissions || {}) },
-        active: true
-      });
-      inv.used = true;
-
-      return res.status(201).json({
-        staff: {
-          id: staffId,
-          shopId: inv.shop_id,
-          name: inv.staff_name,
-          phone: inv.staff_phone
-        }
-      });
+      return res.status(201).json({ staff: { id: staffId, shopId: inv.shop_id, name: inv.staff_name, phone: inv.staff_phone } });
     }
+
+    const inv = memoryDb.staff_invites.find(x => x.code === inviteCode);
+    if (!inv) return res.status(404).json({ error: 'इनवाइट कोड गलत है' });
+    if (inv.used) return res.status(409).json({ error: 'यह इनवाइट कोड पहले ही इस्तेमाल हो चुका है' });
+
+    const staffId = `staff-${Date.now()}`;
+    memoryDb.staff_members.push({
+      id: staffId, shop_id: inv.shop_id, name: inv.staff_name, phone: inv.staff_phone,
+      password, permissions: { ...DEFAULT_PERMISSIONS, ...(inv.permissions || {}) }, active: true
+    });
+    inv.used = true;
+    return res.status(201).json({ staff: { id: staffId, shopId: inv.shop_id, name: inv.staff_name, phone: inv.staff_phone } });
   } catch (err) {
     console.error('Staff register error:', err);
-    return res.status(500).json({ error: 'Failed to complete staff registration' });
+    return res.status(500).json({ error: 'स्टाफ रजिस्ट्रेशन में समस्या आई' });
   }
 });
 
-app.get('/api/items', async (req, res) => {
+app.get('/api/sync', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
     if (!sess) return res.status(401).json({ error: 'Unauthorized' });
 
     if (pool) {
-      const r = await pool.query('SELECT * FROM items WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]);
-      return res.json({ items: r.rows });
+      const [itemsR, billsR, retsR, buysR, paysR, staffR] = await Promise.all([
+        pool.query('SELECT * FROM items WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
+        pool.query('SELECT * FROM bills WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
+        pool.query('SELECT * FROM returns_exchanges WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
+        pool.query('SELECT * FROM purchases WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
+        pool.query('SELECT * FROM khata_payments WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
+        sess.role === 'owner'
+          ? pool.query('SELECT id, name, phone, permissions, max_disc, active FROM staff_members WHERE shop_id = $1 ORDER BY joined_at DESC', [sess.shopId])
+          : Promise.resolve({ rows: [] })
+      ]);
+
+      return res.json({
+        items: itemsR.rows.map(r => ({
+          id: r.id, name: r.name, barcode: r.barcode || '',
+          price: Number(r.price || 0), cost: Number(r.cost || 0),
+          stock: Number(r.stock || 0), low: Number(r.low ?? 5),
+          variants: Array.isArray(r.variants) ? r.variants : []
+        })),
+        bills: billsR.rows.map(b => ({
+          id: b.id, no: Number(b.bill_no), date: new Date(b.created_at).getTime(),
+          lines: Array.isArray(b.lines) ? b.lines : [],
+          sub: Number(b.sub_total || 0), disc: Number(b.discount || 0),
+          total: Number(b.total || 0), paid: Number(b.paid || 0),
+          name: b.customer_name || '', phone: b.customer_phone || '',
+          mode: b.payment_mode || 'नकद', by: b.created_by || 'मालिक'
+        })),
+        returns: retsR.rows.map(r => ({
+          id: r.id, no: r.return_no, origBillNo: Number(r.orig_bill_no),
+          date: new Date(r.created_at).getTime(),
+          name: r.customer_name || '', phone: r.customer_phone || '',
+          reason: r.reason || '',
+          returnedLines: Array.isArray(r.returned_lines) ? r.returned_lines : [],
+          exchangeLines: Array.isArray(r.exchange_lines) ? r.exchange_lines : [],
+          retCredit: Number(r.ret_credit || 0), exTotal: Number(r.ex_total || 0),
+          netDiff: Number(r.net_diff || 0)
+        })),
+        buys: buysR.rows.map(p => ({
+          id: p.id, item: p.item_id, name: p.item_name, varLabel: p.var_label || '',
+          qty: Number(p.qty || 0), cost: Number(p.cost || 0),
+          sup: p.agency_name || '', contactName: p.contact_person || '',
+          contactPhone: p.contact_phone || '', date: new Date(p.created_at).getTime()
+        })),
+        pays: paysR.rows.map(k => ({
+          id: k.id, key: k.party_key, amount: Number(k.amount || 0),
+          date: new Date(k.created_at).getTime()
+        })),
+        staff: staffR.rows.map(s => ({
+          id: s.id, name: s.name, phone: s.phone,
+          perm: { ...DEFAULT_PERMISSIONS, ...(s.permissions || {}) },
+          maxDisc: Number(s.max_disc ?? 5), active: s.active !== false
+        }))
+      });
     }
-    return res.json({ items: memoryDb.items.filter((i) => i.shop_id === sess.shopId) });
+
+    return res.json({
+      items: memoryDb.items.filter(i => i.shop_id === sess.shopId),
+      bills: memoryDb.bills.filter(b => b.shop_id === sess.shopId),
+      returns: memoryDb.returns.filter(r => r.shop_id === sess.shopId),
+      buys: memoryDb.buys.filter(p => p.shop_id === sess.shopId),
+      pays: memoryDb.pays.filter(k => k.shop_id === sess.shopId),
+      staff: sess.role === 'owner' ? memoryDb.staff_members.filter(s => s.shop_id === sess.shopId) : []
+    });
   } catch (err) {
-    console.error('Get items error:', err);
-    return res.status(500).json({ error: 'Failed to load items' });
+    console.error('Sync error:', err);
+    return res.status(500).json({ error: 'सिंक में समस्या आई' });
   }
 });
 
@@ -491,33 +476,54 @@ app.post('/api/items', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
     if (!sess) return res.status(401).json({ error: 'Unauthorized' });
-    if (sess.role !== 'owner' && !sess.permissions?.canManageItems) {
-      return res.status(403).json({ error: 'Permission denied' });
-    }
+    if (sess.role !== 'owner' && !sess.permissions?.editStock) return res.status(403).json({ error: 'अनुमति नहीं है' });
 
+    const id = String(req.body.id || `item-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`);
     const name = String(req.body.name || '').trim();
-    const sellingPrice = Number(req.body.selling_price ?? req.body.price ?? 0);
+    const barcode = String(req.body.barcode || '').trim();
+    const price = Number(req.body.price ?? req.body.selling_price ?? 0);
+    const cost = Number(req.body.cost ?? 0);
     const stock = Number(req.body.stock ?? 0);
+    const low = Number(req.body.low ?? 5);
+    const variants = Array.isArray(req.body.variants) ? req.body.variants : [];
+    if (!name) return res.status(400).json({ error: 'आइटम का नाम ज़रूरी है' });
 
-    if (!name || sellingPrice <= 0) {
-      return res.status(400).json({ error: 'Valid name and price are required' });
-    }
-
-    const id = `item-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     if (pool) {
       const r = await pool.query(
-        'INSERT INTO items (id, shop_id, name, selling_price, stock) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-        [id, sess.shopId, name, sellingPrice, stock]
+        `INSERT INTO items (id, shop_id, name, barcode, price, cost, stock, low, variants)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name, barcode = EXCLUDED.barcode, price = EXCLUDED.price,
+           cost = EXCLUDED.cost, stock = EXCLUDED.stock, low = EXCLUDED.low, variants = EXCLUDED.variants
+         RETURNING *`,
+        [id, sess.shopId, name, barcode, price, cost, stock, low, JSON.stringify(variants)]
       );
       return res.status(201).json({ item: r.rows[0] });
-    } else {
-      const item = { id, shop_id: sess.shopId, name, selling_price: sellingPrice, stock };
-      memoryDb.items.unshift(item);
-      return res.status(201).json({ item });
     }
+
+    const item = { id, shop_id: sess.shopId, name, barcode, price, cost, stock, low, variants };
+    const idx = memoryDb.items.findIndex(x => x.id === id);
+    if (idx >= 0) memoryDb.items[idx] = item; else memoryDb.items.unshift(item);
+    return res.status(201).json({ item });
   } catch (err) {
-    console.error('Add item error:', err);
-    return res.status(500).json({ error: 'Failed to add item' });
+    console.error('Save item error:', err);
+    return res.status(500).json({ error: 'आइटम सेव नहीं हो पाया' });
+  }
+});
+
+app.delete('/api/items/:id', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner' && !sess.permissions?.editStock) return res.status(403).json({ error: 'अनुमति नहीं है' });
+
+    const itemId = String(req.params.id || '');
+    if (pool) await pool.query('DELETE FROM items WHERE id = $1 AND shop_id = $2', [itemId, sess.shopId]);
+    else memoryDb.items = memoryDb.items.filter(x => !(x.id === itemId && x.shop_id === sess.shopId));
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete item error:', err);
+    return res.status(500).json({ error: 'आइटम डिलीट नहीं हो पाया' });
   }
 });
 
@@ -525,89 +531,147 @@ app.post('/api/bills', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
     if (!sess) return res.status(401).json({ error: 'Unauthorized' });
-    if (sess.role !== 'owner' && !sess.permissions?.canBill) {
-      return res.status(403).json({ error: 'Permission denied' });
-    }
+    if (sess.role !== 'owner' && !sess.permissions?.sell) return res.status(403).json({ error: 'अनुमति नहीं है' });
 
     const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
-    const subTotal = Number(req.body.sub_total ?? 0);
-    const discount = Number(req.body.discount ?? 0);
+    const subTotal = Number(req.body.sub ?? req.body.sub_total ?? 0);
+    const discount = Number(req.body.disc ?? req.body.discount ?? 0);
     const total = Number(req.body.total ?? Math.max(0, subTotal - discount));
     const paid = Number(req.body.paid ?? total);
-    const customerName = String(req.body.customer_name || 'Walk-in Customer').trim();
-    const customerPhone = String(req.body.customer_phone || '').trim();
-    const paymentMode = String(req.body.payment_mode || 'Cash').trim();
-
-    const billId = `bill-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    const customerName = String(req.body.name ?? req.body.customer_name ?? '').trim();
+    const customerPhone = String(req.body.phone ?? req.body.customer_phone ?? '').trim();
+    const paymentMode = String(req.body.mode ?? req.body.payment_mode ?? 'नकद').trim();
+    const billId = String(req.body.id || `bill-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`);
 
     if (pool) {
-      const cntRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM bills WHERE shop_id = $1', [sess.shopId]);
-      const billNo = (cntRes.rows[0]?.cnt || 0) + 1;
-
+      const maxRes = await pool.query('SELECT COALESCE(MAX(bill_no), 0)::int AS max_no FROM bills WHERE shop_id = $1', [sess.shopId]);
+      const billNo = Number(req.body.no) || ((maxRes.rows[0]?.max_no || 0) + 1);
       const ins = await pool.query(
         `INSERT INTO bills (id, shop_id, bill_no, customer_name, customer_phone, payment_mode, created_by, lines, sub_total, discount, total, paid)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)
-         RETURNING *`,
-        [
-          billId,
-          sess.shopId,
-          billNo,
-          customerName,
-          customerPhone,
-          paymentMode,
-          `${sess.userName} (${sess.role})`,
-          JSON.stringify(lines),
-          subTotal,
-          discount,
-          total,
-          paid
-        ]
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12) RETURNING *`,
+        [billId, sess.shopId, billNo, customerName, customerPhone, paymentMode, sess.userName || 'मालिक', JSON.stringify(lines), subTotal, discount, total, paid]
       );
-
       for (const line of lines) {
-        if (line?.itemId && Number(line?.qty) > 0) {
-          await pool.query(
-            'UPDATE items SET stock = GREATEST(0, stock - $1) WHERE id = $2 AND shop_id = $3',
-            [Number(line.qty), line.itemId, sess.shopId]
-          );
+        if (line?.id && Number(line?.qty) > 0) {
+          await pool.query('UPDATE items SET stock = GREATEST(0, stock - $1) WHERE id = $2 AND shop_id = $3', [Number(line.qty), line.id, sess.shopId]);
         }
       }
-
-      return res.status(201).json({ bill: ins.rows[0] });
-    } else {
-      const billNo = memoryDb.bills.filter((b) => b.shop_id === sess.shopId).length + 1;
-      const bill = {
-        id: billId,
-        shop_id: sess.shopId,
-        bill_no: billNo,
-        customer_name: customerName,
-        customer_phone: customerPhone,
-        payment_mode: paymentMode,
-        created_by: `${sess.userName} (${sess.role})`,
-        lines,
-        sub_total: subTotal,
-        discount,
-        total,
-        paid
-      };
-      memoryDb.bills.unshift(bill);
-      return res.status(201).json({ bill });
+      return res.status(201).json({ bill: ins.rows[0], billNo });
     }
+
+    const billNo = Number(req.body.no) || (memoryDb.bills.filter(b => b.shop_id === sess.shopId).length + 1);
+    const bill = { id: billId, shop_id: sess.shopId, no: billNo, date: Date.now(), name: customerName, phone: customerPhone, mode: paymentMode, by: sess.userName || 'मालिक', lines, sub: subTotal, disc: discount, total, paid };
+    memoryDb.bills.unshift(bill);
+    return res.status(201).json({ bill, billNo });
   } catch (err) {
     console.error('Save bill error:', err);
-    return res.status(500).json({ error: 'Failed to save bill' });
+    return res.status(500).json({ error: 'बिल सेव नहीं हो पाया' });
   }
 });
 
-initDatabase()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Meri Dukaan Backend listening on port ${PORT} (${pool ? 'PostgreSQL' : 'Memory'})`);
-    });
-  })
-  .catch((err) => {
-    console.error('DB init error:', err);
-    app.listen(PORT, () => {
-      console.log(`Meri Dukaan Backend listening on port ${PORT} (Fallback mode)`);
-    });
-  });
+app.post('/api/returns', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+
+    const slipId = String(req.body.id || `ret-${Date.now()}`);
+    const returnNo = String(req.body.no || `RET-${Date.now().toString().slice(-4)}`);
+    const origBillNo = Number(req.body.origBillNo || 0);
+    const customerName = String(req.body.name || '').trim();
+    const customerPhone = String(req.body.phone || '').trim();
+    const reason = String(req.body.reason || '').trim();
+    const returnedLines = Array.isArray(req.body.returnedLines) ? req.body.returnedLines : [];
+    const exchangeLines = Array.isArray(req.body.exchangeLines) ? req.body.exchangeLines : [];
+    const retCredit = Number(req.body.retCredit || 0);
+    const exTotal = Number(req.body.exTotal || 0);
+    const netDiff = Number(req.body.netDiff || 0);
+
+    if (pool) {
+      await pool.query(
+        `INSERT INTO returns_exchanges (id, shop_id, return_no, orig_bill_no, customer_name, customer_phone, reason, returned_lines, exchange_lines, ret_credit, ex_total, net_diff)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12)`,
+        [slipId, sess.shopId, returnNo, origBillNo, customerName, customerPhone, reason, JSON.stringify(returnedLines), JSON.stringify(exchangeLines), retCredit, exTotal, netDiff]
+      );
+      for (const l of returnedLines) {
+        if (l?.id && Number(l?.qty) > 0) await pool.query('UPDATE items SET stock = stock + $1 WHERE id = $2 AND shop_id = $3', [Number(l.qty), l.id, sess.shopId]);
+      }
+      for (const ex of exchangeLines) {
+        if (ex?.id && Number(ex?.qty) > 0) await pool.query('UPDATE items SET stock = GREATEST(0, stock - $1) WHERE id = $2 AND shop_id = $3', [Number(ex.qty), ex.id, sess.shopId]);
+      }
+    } else {
+      memoryDb.returns.unshift({ id: slipId, shop_id: sess.shopId, no: returnNo, origBillNo, date: Date.now(), name: customerName, phone: customerPhone, reason, returnedLines, exchangeLines, retCredit, exTotal, netDiff });
+    }
+    return res.status(201).json({ ok: true, id: slipId });
+  } catch (err) {
+    console.error('Return save error:', err);
+    return res.status(500).json({ error: 'रिटर्न स्लिप सेव नहीं हो पाई' });
+  }
+});
+
+app.post('/api/purchases', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner' && !sess.permissions?.buy) return res.status(403).json({ error: 'अनुमति नहीं है' });
+
+    const id = String(req.body.id || `buy-${Date.now()}`);
+    const itemId = req.body.item || null;
+    const itemName = String(req.body.name || '').trim();
+    const varLabel = String(req.body.varLabel || '').trim();
+    const qty = Number(req.body.qty || 0);
+    const cost = Number(req.body.cost || 0);
+    const sup = String(req.body.sup || '').trim();
+    const contactName = String(req.body.contactName || '').trim();
+    const contactPhone = String(req.body.contactPhone || '').trim();
+
+    if (pool) {
+      await pool.query(
+        `INSERT INTO purchases (id, shop_id, item_id, item_name, var_label, qty, cost, agency_name, contact_person, contact_phone)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [id, sess.shopId, itemId, itemName, varLabel, qty, cost, sup, contactName, contactPhone]
+      );
+      if (itemId && qty > 0) {
+        await pool.query('UPDATE items SET stock = stock + $1, cost = CASE WHEN $2 > 0 THEN $2 ELSE cost END WHERE id = $3 AND shop_id = $4', [qty, cost, itemId, sess.shopId]);
+      }
+    } else {
+      memoryDb.buys.unshift({ id, shop_id: sess.shopId, item: itemId, name: itemName, varLabel, qty, cost, sup, contactName, contactPhone, date: Date.now() });
+    }
+    return res.status(201).json({ ok: true, id });
+  } catch (err) {
+    console.error('Purchase save error:', err);
+    return res.status(500).json({ error: 'खरीद सेव नहीं हो पाई' });
+  }
+});
+
+app.post('/api/khata/settle', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner' && !sess.permissions?.collect) return res.status(403).json({ error: 'अनुमति नहीं है' });
+
+    const partyKey = String(req.body.key || '').trim();
+    const amount = Number(req.body.amount || 0);
+    const billIds = Array.isArray(req.body.billIds) ? req.body.billIds : [];
+    const payId = `pay-${Date.now()}`;
+
+    if (pool) {
+      if (billIds.length > 0) {
+        await pool.query('UPDATE bills SET paid = total WHERE shop_id = $1 AND id = ANY($2::text[])', [sess.shopId, billIds]);
+      }
+      await pool.query('INSERT INTO khata_payments (id, shop_id, party_key, amount) VALUES ($1, $2, $3, $4)', [payId, sess.shopId, partyKey, amount]);
+    } else {
+      memoryDb.pays.unshift({ id: payId, shop_id: sess.shopId, key: partyKey, amount, date: Date.now() });
+    }
+    return res.status(201).json({ ok: true, id: payId });
+  } catch (err) {
+    console.error('Khata settle error:', err);
+    return res.status(500).json({ error: 'उधारी चुकता करने में समस्या आई' });
+  }
+});
+
+initDatabase().then(() => {
+  app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT}`));
+}).catch((err) => {
+  console.error('DB init error:', err);
+  app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT} (fallback)`));
+});
