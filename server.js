@@ -1,3 +1,6 @@
+import expressPkg from "express";
+import syncAndAuthRouter from "./routes/syncAndAuth.mjs";
+
 import express from 'express';
 import cors from 'cors';
 import pg from 'pg';
@@ -7,34 +10,28 @@ const { Pool } = pg;
 const app = express();
 
 // === MERI DUKAAN SYNC & AUTH OVERRIDE START ===
-import expressPkg from "express";
-import syncAndAuthRouter from "./routes/syncAndAuth.mjs";
-if (typeof app !== "undefined" && app && typeof app.use === "function") {
-  app.use(expressPkg.json({ limit: "10mb" }));
-  app.use(expressPkg.urlencoded({ extended: true, limit: "10mb" }));
-  app.use("/api", syncAndAuthRouter);
-}
+app.use((req, res, next) => {
+  const reqOrigin = req.headers.origin;
+  res.setHeader("Access-Control-Allow-Origin", reqOrigin || "*");
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    req.headers["access-control-request-headers"] || "Content-Type, Authorization, X-Requested-With"
+  );
+  if (req.method === "OPTIONS") {
+    return res.status(204).end();
+  }
+  return next();
+});
+app.use(expressPkg.json({ limit: "10mb" }));
+app.use(expressPkg.urlencoded({ extended: true, limit: "10mb" }));
+app.use("/api", syncAndAuthRouter);
 // === MERI DUKAAN SYNC & AUTH OVERRIDE END ===
 
-// === MERI DUKAAN TOP CORS FIX START ===
-if (typeof app !== "undefined" && app && typeof app.use === "function") {
-  app.use((req, res, next) => {
-    const reqOrigin = req.headers.origin;
-    res.setHeader("Access-Control-Allow-Origin", reqOrigin || "*");
-    res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-    res.setHeader(
-      "Access-Control-Allow-Headers",
-      req.headers["access-control-request-headers"] || "Content-Type, Authorization, X-Requested-With"
-    );
-    if (req.method === "OPTIONS") {
-      return res.status(204).end();
-    }
-    return next();
-  });
-}
-// === MERI DUKAAN TOP CORS FIX END ===
+
+
+
 
 
 

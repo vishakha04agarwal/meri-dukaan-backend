@@ -30,9 +30,7 @@ function writeStore(next) {
   try {
     fs.mkdirSync(storeDir, { recursive: true });
     fs.writeFileSync(storePath, JSON.stringify(next), "utf8");
-  } catch (_) {
-    // Keep memoryStore active even if disk write is restricted
-  }
+  } catch (_) {}
 }
 
 function handleLogin(req, res) {
