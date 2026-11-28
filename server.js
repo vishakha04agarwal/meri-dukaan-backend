@@ -32,7 +32,7 @@ const DEFAULT_PERMISSIONS = {
 };
 
 app.use(cors());
-app.use(express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 function normalizePhone(raw) {
   return String(raw || '').replace(/\D/g, '').slice(-10);
@@ -453,16 +453,26 @@ app.patch('/api/staff/:id', async (req, res) => {
     const staffId = String(req.params.id || '');
     const active = req.body.active !== undefined ? Boolean(req.body.active) : true;
     const permissions = req.body.permissions ? { ...DEFAULT_PERMISSIONS, ...req.body.permissions } : null;
+    const maxDisc = req.body.maxDisc !== undefined ? Number(req.body.maxDisc) : null;
 
     if (pool) {
-      if (permissions) {
-        await pool.query('UPDATE staff_members SET active = $1, permissions = $2::jsonb WHERE id = $3 AND shop_id = $4', [active, JSON.stringify(permissions), staffId, sess.shopId]);
-      } else {
-        await pool.query('UPDATE staff_members SET active = $1 WHERE id = $2 AND shop_id = $3', [active, staffId, sess.shopId]);
-      }
+      const curRes = await pool.query('SELECT permissions, active, max_disc FROM staff_members WHERE id = $1 AND shop_id = $2 LIMIT 1', [staffId, sess.shopId]);
+      const cur = curRes.rows[0];
+      if (!cur) return res.status(404).json({ error: 'स्टाफ नहीं मिला' });
+      const nextActive = req.body.active !== undefined ? active : cur.active;
+      const nextPerm = permissions || cur.permissions;
+      const nextDisc = maxDisc !== null && !Number.isNaN(maxDisc) ? maxDisc : cur.max_disc;
+      await pool.query(
+        'UPDATE staff_members SET active = $1, permissions = $2::jsonb, max_disc = $3 WHERE id = $4 AND shop_id = $5',
+        [nextActive, JSON.stringify(nextPerm), nextDisc, staffId, sess.shopId]
+      );
     } else {
       const st = memoryDb.staff_members.find(s => s.id === staffId && s.shop_id === sess.shopId);
-      if (st) { st.active = active; if (permissions) st.permissions = permissions; }
+      if (st) {
+        if (req.body.active !== undefined) st.active = active;
+        if (permissions) st.permissions = permissions;
+        if (maxDisc !== null && !Number.isNaN(maxDisc)) st.max_disc = maxDisc;
+      }
     }
     return res.json({ ok: true });
   } catch (err) {
@@ -750,6 +760,71 @@ app.post('/api/khata/settle', async (req, res) => {
   } catch (err) {
     console.error('Khata settle error:', err);
     return res.status(500).json({ error: 'उधारी चुकता करने में समस्या आई' });
+  }
+});
+
+app.post('/api/sync/push', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+
+    const items = Array.isArray(req.body.items) ? req.body.items : [];
+    const bills = Array.isArray(req.body.bills) ? req.body.bills : [];
+    const returns = Array.isArray(req.body.returns) ? req.body.returns : [];
+    const buys = Array.isArray(req.body.buys) ? req.body.buys : [];
+    const pays = Array.isArray(req.body.pays) ? req.body.pays : [];
+
+    if (pool) {
+      for (const it of items) {
+        if (!it?.id || !it?.name) continue;
+        await pool.query(
+          `INSERT INTO items (id, shop_id, name, barcode, price, cost, stock, low, variants)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name, barcode = EXCLUDED.barcode, price = EXCLUDED.price,
+             cost = EXCLUDED.cost, stock = EXCLUDED.stock, low = EXCLUDED.low, variants = EXCLUDED.variants`,
+          [String(it.id), sess.shopId, String(it.name), String(it.barcode || ''), Number(it.price || 0), Number(it.cost || 0), Number(it.stock || 0), Number(it.low ?? 5), JSON.stringify(Array.isArray(it.variants) ? it.variants : [])]
+        );
+      }
+      for (const b of bills) {
+        if (!b?.id) continue;
+        await pool.query(
+          `INSERT INTO bills (id, shop_id, bill_no, customer_name, customer_phone, payment_mode, created_by, lines, sub_total, discount, total, paid)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)
+           ON CONFLICT (id) DO NOTHING`,
+          [String(b.id), sess.shopId, Number(b.no || 1), String(b.name || ''), String(b.phone || ''), String(b.mode || 'नकद'), String(b.by || sess.userName || 'मालिक'), JSON.stringify(Array.isArray(b.lines) ? b.lines : []), Number(b.sub || 0), Number(b.disc || 0), Number(b.total || 0), Number(b.paid || 0)]
+        );
+      }
+      for (const r of returns) {
+        if (!r?.id) continue;
+        await pool.query(
+          `INSERT INTO returns_exchanges (id, shop_id, return_no, orig_bill_no, customer_name, customer_phone, reason, returned_lines, exchange_lines, ret_credit, ex_total, net_diff)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12)
+           ON CONFLICT (id) DO NOTHING`,
+          [String(r.id), sess.shopId, String(r.no || 'RET-1'), Number(r.origBillNo || 0), String(r.name || ''), String(r.phone || ''), String(r.reason || ''), JSON.stringify(Array.isArray(r.returnedLines) ? r.returnedLines : []), JSON.stringify(Array.isArray(r.exchangeLines) ? r.exchangeLines : []), Number(r.retCredit || 0), Number(r.exTotal || 0), Number(r.netDiff || 0)]
+        );
+      }
+      for (const p of buys) {
+        if (!p?.id) continue;
+        await pool.query(
+          `INSERT INTO purchases (id, shop_id, item_id, item_name, var_label, qty, cost, agency_name, contact_person, contact_phone)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           ON CONFLICT (id) DO NOTHING`,
+          [String(p.id), sess.shopId, p.item || null, String(p.name || ''), String(p.varLabel || ''), Number(p.qty || 0), Number(p.cost || 0), String(p.sup || ''), String(p.contactName || ''), String(p.contactPhone || '')]
+        );
+      }
+      for (const k of pays) {
+        if (!k?.id) continue;
+        await pool.query(
+          'INSERT INTO khata_payments (id, shop_id, party_key, amount) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING',
+          [String(k.id), sess.shopId, String(k.key || ''), Number(k.amount || 0)]
+        );
+      }
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Sync push error:', err);
+    return res.status(500).json({ error: 'ऑफ़लाइन सिंक पुश में समस्या आई' });
   }
 });
 
