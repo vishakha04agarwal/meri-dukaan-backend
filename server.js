@@ -6,6 +6,16 @@ import crypto from 'crypto';
 const { Pool } = pg;
 const app = express();
 
+// === MERI DUKAAN SYNC & AUTH OVERRIDE START ===
+import expressPkg from "express";
+import syncAndAuthRouter from "./routes/syncAndAuth.mjs";
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use(expressPkg.json({ limit: "10mb" }));
+  app.use(expressPkg.urlencoded({ extended: true, limit: "10mb" }));
+  app.use("/api", syncAndAuthRouter);
+}
+// === MERI DUKAAN SYNC & AUTH OVERRIDE END ===
+
 // === MERI DUKAAN TOP CORS FIX START ===
 if (typeof app !== "undefined" && app && typeof app.use === "function") {
   app.use((req, res, next) => {
@@ -26,12 +36,7 @@ if (typeof app !== "undefined" && app && typeof app.use === "function") {
 }
 // === MERI DUKAAN TOP CORS FIX END ===
 
-// === MERI DUKAAN SYNC & AUTH OVERRIDE START ===
-import syncAndAuthRouter from "./routes/syncAndAuth.mjs";
-if (typeof app !== "undefined" && app && typeof app.use === "function") {
-  app.use("/api", syncAndAuthRouter);
-}
-// === MERI DUKAAN SYNC & AUTH OVERRIDE END ===
+
 
 // === MERI DUKAAN AUTH ROUTE START ===
 import authFallbackRouter from "./routes/authFallback.mjs";

@@ -6,47 +6,61 @@ import { fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const storePath = path.join(__dirname, "..", "data", "pos-store.json");
+const storeDir = path.join(__dirname, "..", "data");
+const storePath = path.join(storeDir, "pos-store.json");
 
 const router = Router();
+let memoryStore = { state: null, updatedAt: null };
 
 function readStore() {
   try {
-    if (!fs.existsSync(storePath)) {
-      return { state: null, updatedAt: null };
+    if (fs.existsSync(storePath)) {
+      const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        memoryStore = parsed;
+        return parsed;
+      }
     }
-    return JSON.parse(fs.readFileSync(storePath, "utf8"));
-  } catch {
-    return { state: null, updatedAt: null };
-  }
+  } catch (_) {}
+  return memoryStore;
 }
 
 function writeStore(next) {
-  fs.writeFileSync(storePath, JSON.stringify(next, null, 2), "utf8");
+  memoryStore = next;
+  try {
+    fs.mkdirSync(storeDir, { recursive: true });
+    fs.writeFileSync(storePath, JSON.stringify(next), "utf8");
+  } catch (_) {
+    // Keep memoryStore active even if disk write is restricted
+  }
 }
 
 function handleLogin(req, res) {
-  const body = req.body || {};
-  const cleanPhone = String(body.phone || body.mobile || "").trim();
-  const cleanName = String(
-    body.name || body.ownerName || body.shopName || (cleanPhone ? `दुकान (${cleanPhone})` : "मालिक")
-  ).trim();
-  const role = String(body.role || "owner").trim();
-  const token = crypto.randomBytes(24).toString("hex");
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const cleanPhone = String(body.phone || body.mobile || "").trim();
+    const cleanName = String(
+      body.name || body.ownerName || body.shopName || (cleanPhone ? `दुकान (${cleanPhone})` : "मालिक")
+    ).trim();
+    const role = String(body.role || "owner").trim();
+    const token = crypto.randomBytes(24).toString("hex");
 
-  return res.json({
-    ok: true,
-    token,
-    name: cleanName,
-    phone: cleanPhone,
-    role,
-    user: {
-      id: cleanPhone || "owner_1",
+    return res.json({
+      ok: true,
+      token,
       name: cleanName,
       phone: cleanPhone,
       role,
-    },
-  });
+      user: {
+        id: cleanPhone || "owner_1",
+        name: cleanName,
+        phone: cleanPhone,
+        role,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || "Login error" });
+  }
 }
 
 router.post("/auth/login", handleLogin);
@@ -62,16 +76,23 @@ router.get("/sync", (req, res) => {
 });
 
 function handleSyncSave(req, res) {
-  const body = req.body || {};
-  const incomingState = body.state && typeof body.state === "object" ? body.state : body;
-  const store = readStore();
-  store.state = incomingState;
-  store.updatedAt = new Date().toISOString();
-  writeStore(store);
-  return res.json({
-    ok: true,
-    updatedAt: store.updatedAt,
-  });
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const incomingState = body.state && typeof body.state === "object" ? body.state : body;
+    const store = readStore();
+    const nextStore = {
+      ...store,
+      state: incomingState,
+      updatedAt: new Date().toISOString(),
+    };
+    writeStore(nextStore);
+    return res.json({
+      ok: true,
+      updatedAt: nextStore.updatedAt,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || "Sync save error" });
+  }
 }
 
 router.post("/sync", handleSyncSave);
