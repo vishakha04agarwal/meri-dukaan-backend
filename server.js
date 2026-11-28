@@ -830,18 +830,7 @@ app.post('/api/sync/push', async (req, res) => {
 
 initDatabase().then(() => {
   
-// === MERI DUKAAN POS SYNC ROUTE START ===
-try {
-  const cors = require("cors");
-  if (typeof app !== "undefined" && app && typeof app.use === "function") {
-    app.use(cors({ origin: true, credentials: true }));
-  }
-} catch (_) {}
 
-if (typeof app !== "undefined" && app && typeof app.use === "function") {
-  app.use("/api", require("./routes/posSync"));
-}
-// === MERI DUKAAN POS SYNC ROUTE END ===
 
 app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT}`));
 }).catch((err) => {
@@ -856,9 +845,22 @@ try {
 } catch (_) {}
 
 if (typeof app !== "undefined" && app && typeof app.use === "function") {
-  app.use("/api", require("./routes/posSync"));
 }
 // === MERI DUKAAN POS SYNC ROUTE END ===
 
 app.listen(PORT, () => console.log(`Meri Dukaan Backend running on ${PORT} (fallback)`));
 });
+
+// === MERI DUKAAN POS SYNC ROUTE START ===
+import posSyncRouter from "./routes/posSync.mjs";
+try {
+  const { default: corsPkg } = await import("cors");
+  if (typeof app !== "undefined" && app && typeof app.use === "function") {
+    app.use(corsPkg({ origin: true, credentials: true }));
+  }
+} catch (_) {}
+
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use("/api", posSyncRouter);
+}
+// === MERI DUKAAN POS SYNC ROUTE END ===
