@@ -326,6 +326,29 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+app.patch('/api/shop', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner') return res.status(403).json({ error: 'सिर्फ मालिक सेटिंग बदल सकता है' });
+
+    const shopName = req.body.shopName !== undefined ? String(req.body.shopName).trim() : sess.shopName;
+    const upiId = req.body.upiId !== undefined ? String(req.body.upiId).trim() : sess.upiId;
+    if (shopName.length < 2) return res.status(400).json({ error: 'दुकान का नाम कम से कम 2 अक्षर का होना चाहिए' });
+
+    if (pool) {
+      await pool.query('UPDATE shops SET shop_name = $1, upi_id = $2 WHERE id = $3', [shopName, upiId, sess.shopId]);
+    } else {
+      const sh = memoryDb.shops.find(s => s.id === sess.shopId);
+      if (sh) { sh.shop_name = shopName; sh.upi_id = upiId; }
+    }
+    return res.json({ ok: true, shopName, upiId });
+  } catch (err) {
+    console.error('Shop update error:', err);
+    return res.status(500).json({ error: 'दुकान सेटिंग सेव नहीं हो पाई' });
+  }
+});
+
 app.post('/api/auth/staff/invite', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
@@ -398,13 +421,63 @@ app.post('/api/auth/staff/register', async (req, res) => {
   }
 });
 
+app.get('/api/staff', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner') return res.status(403).json({ error: 'सिर्फ मालिक स्टाफ देख सकता है' });
+
+    if (pool) {
+      const r = await pool.query('SELECT id, name, phone, permissions, max_disc, active FROM staff_members WHERE shop_id = $1 ORDER BY joined_at DESC', [sess.shopId]);
+      return res.json({
+        staff: r.rows.map(s => ({
+          id: s.id, name: s.name, phone: s.phone,
+          perm: { ...DEFAULT_PERMISSIONS, ...(s.permissions || {}) },
+          maxDisc: Number(s.max_disc ?? 5), active: s.active !== false
+        }))
+      });
+    }
+    return res.json({ staff: memoryDb.staff_members.filter(s => s.shop_id === sess.shopId) });
+  } catch (err) {
+    console.error('Get staff error:', err);
+    return res.status(500).json({ error: 'स्टाफ सूची नहीं मिल पाई' });
+  }
+});
+
+app.patch('/api/staff/:id', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+    if (sess.role !== 'owner') return res.status(403).json({ error: 'सिर्फ मालिक स्टाफ अपडेट कर सकता है' });
+
+    const staffId = String(req.params.id || '');
+    const active = req.body.active !== undefined ? Boolean(req.body.active) : true;
+    const permissions = req.body.permissions ? { ...DEFAULT_PERMISSIONS, ...req.body.permissions } : null;
+
+    if (pool) {
+      if (permissions) {
+        await pool.query('UPDATE staff_members SET active = $1, permissions = $2::jsonb WHERE id = $3 AND shop_id = $4', [active, JSON.stringify(permissions), staffId, sess.shopId]);
+      } else {
+        await pool.query('UPDATE staff_members SET active = $1 WHERE id = $2 AND shop_id = $3', [active, staffId, sess.shopId]);
+      }
+    } else {
+      const st = memoryDb.staff_members.find(s => s.id === staffId && s.shop_id === sess.shopId);
+      if (st) { st.active = active; if (permissions) st.permissions = permissions; }
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Update staff error:', err);
+    return res.status(500).json({ error: 'स्टाफ अपडेट नहीं हो पाया' });
+  }
+});
+
 app.get('/api/sync', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
     if (!sess) return res.status(401).json({ error: 'Unauthorized' });
 
     if (pool) {
-      const [itemsR, billsR, retsR, buysR, paysR, staffR] = await Promise.all([
+      const [itemsR, billsR, retsR, buysR, paysR, staffR, shopR] = await Promise.all([
         pool.query('SELECT * FROM items WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
         pool.query('SELECT * FROM bills WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
         pool.query('SELECT * FROM returns_exchanges WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
@@ -412,10 +485,12 @@ app.get('/api/sync', async (req, res) => {
         pool.query('SELECT * FROM khata_payments WHERE shop_id = $1 ORDER BY created_at DESC', [sess.shopId]),
         sess.role === 'owner'
           ? pool.query('SELECT id, name, phone, permissions, max_disc, active FROM staff_members WHERE shop_id = $1 ORDER BY joined_at DESC', [sess.shopId])
-          : Promise.resolve({ rows: [] })
+          : Promise.resolve({ rows: [] }),
+        pool.query('SELECT shop_name, upi_id FROM shops WHERE id = $1 LIMIT 1', [sess.shopId])
       ]);
 
       return res.json({
+        shop: shopR.rows[0] ? { shopName: shopR.rows[0].shop_name, upiId: shopR.rows[0].upi_id || '' } : null,
         items: itemsR.rows.map(r => ({
           id: r.id, name: r.name, barcode: r.barcode || '',
           price: Number(r.price || 0), cost: Number(r.cost || 0),
@@ -459,6 +534,7 @@ app.get('/api/sync', async (req, res) => {
     }
 
     return res.json({
+      shop: null,
       items: memoryDb.items.filter(i => i.shop_id === sess.shopId),
       bills: memoryDb.bills.filter(b => b.shop_id === sess.shopId),
       returns: memoryDb.returns.filter(r => r.shop_id === sess.shopId),
@@ -544,6 +620,9 @@ app.post('/api/bills', async (req, res) => {
     const billId = String(req.body.id || `bill-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`);
 
     if (pool) {
+      const exists = await pool.query('SELECT id, bill_no FROM bills WHERE id = $1 AND shop_id = $2 LIMIT 1', [billId, sess.shopId]);
+      if (exists.rows.length > 0) return res.status(200).json({ bill: exists.rows[0], billNo: exists.rows[0].bill_no });
+
       const maxRes = await pool.query('SELECT COALESCE(MAX(bill_no), 0)::int AS max_no FROM bills WHERE shop_id = $1', [sess.shopId]);
       const billNo = Number(req.body.no) || ((maxRes.rows[0]?.max_no || 0) + 1);
       const ins = await pool.query(
@@ -589,7 +668,8 @@ app.post('/api/returns', async (req, res) => {
     if (pool) {
       await pool.query(
         `INSERT INTO returns_exchanges (id, shop_id, return_no, orig_bill_no, customer_name, customer_phone, reason, returned_lines, exchange_lines, ret_credit, ex_total, net_diff)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12)
+         ON CONFLICT (id) DO NOTHING`,
         [slipId, sess.shopId, returnNo, origBillNo, customerName, customerPhone, reason, JSON.stringify(returnedLines), JSON.stringify(exchangeLines), retCredit, exTotal, netDiff]
       );
       for (const l of returnedLines) {
@@ -627,7 +707,8 @@ app.post('/api/purchases', async (req, res) => {
     if (pool) {
       await pool.query(
         `INSERT INTO purchases (id, shop_id, item_id, item_name, var_label, qty, cost, agency_name, contact_person, contact_phone)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (id) DO NOTHING`,
         [id, sess.shopId, itemId, itemName, varLabel, qty, cost, sup, contactName, contactPhone]
       );
       if (itemId && qty > 0) {
@@ -652,13 +733,16 @@ app.post('/api/khata/settle', async (req, res) => {
     const partyKey = String(req.body.key || '').trim();
     const amount = Number(req.body.amount || 0);
     const billIds = Array.isArray(req.body.billIds) ? req.body.billIds : [];
-    const payId = `pay-${Date.now()}`;
+    const payId = String(req.body.id || `pay-${Date.now()}`);
 
     if (pool) {
       if (billIds.length > 0) {
         await pool.query('UPDATE bills SET paid = total WHERE shop_id = $1 AND id = ANY($2::text[])', [sess.shopId, billIds]);
       }
-      await pool.query('INSERT INTO khata_payments (id, shop_id, party_key, amount) VALUES ($1, $2, $3, $4)', [payId, sess.shopId, partyKey, amount]);
+      await pool.query(
+        'INSERT INTO khata_payments (id, shop_id, party_key, amount) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING',
+        [payId, sess.shopId, partyKey, amount]
+      );
     } else {
       memoryDb.pays.unshift({ id: payId, shop_id: sess.shopId, key: partyKey, amount, date: Date.now() });
     }
