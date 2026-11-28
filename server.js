@@ -864,3 +864,11 @@ if (typeof app !== "undefined" && app && typeof app.use === "function") {
   app.use("/api", posSyncRouter);
 }
 // === MERI DUKAAN POS SYNC ROUTE END ===
+
+// === MERI DUKAAN AUTH ROUTE START ===
+import authFallbackRouter from "./routes/authFallback.mjs";
+if (typeof app !== "undefined" && app && typeof app.use === "function") {
+  app.use("/api/auth", authFallbackRouter);
+  app.use("/auth", authFallbackRouter);
+}
+// === MERI DUKAAN AUTH ROUTE END ===
