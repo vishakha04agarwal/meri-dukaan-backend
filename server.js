@@ -20,6 +20,8 @@ if (typeof app !== "undefined" && app && typeof app.use === "function") {
   app.use("/auth", authFallbackRouter);
 }
 // === MERI DUKAAN AUTH ROUTE END ===
+
+
 const PORT = Number(process.env.PORT || 10000);
 const DATABASE_URL = process.env.DATABASE_URL || '';
 
