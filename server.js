@@ -24,8 +24,8 @@ app.use((req, res, next) => {
   }
   return next();
 });
-app.use(expressPkg.json({ limit: "10mb" }));
-app.use(expressPkg.urlencoded({ extended: true, limit: "10mb" }));
+app.use(expressPkg.json({ limit: '15mb' }));
+app.use(expressPkg.urlencoded({ extended: true, limit: '15mb' }));
 app.use("/api", syncAndAuthRouter);
 // === MERI DUKAAN SYNC & AUTH OVERRIDE END ===
 
@@ -78,7 +78,7 @@ const DEFAULT_PERMISSIONS = {
 };
 
 app.use(cors());
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 function normalizePhone(raw) {
   return String(raw || '').replace(/\D/g, '').slice(-10);
@@ -104,6 +104,11 @@ async function initDatabase() {
       owner_pin TEXT DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_phone TEXT DEFAULT '';
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_whatsapp TEXT DEFAULT '';
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS icon_key TEXT DEFAULT 'store';
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_icon_url TEXT DEFAULT '';
+    ALTER TABLE shops ADD COLUMN IF NOT EXISTS qr_data_url TEXT DEFAULT '';
     ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_phone TEXT DEFAULT '';
     ALTER TABLE shops ADD COLUMN IF NOT EXISTS shop_whatsapp TEXT DEFAULT '';
     ALTER TABLE shops ADD COLUMN IF NOT EXISTS icon_key TEXT DEFAULT 'store';
@@ -435,16 +440,47 @@ app.patch('/api/shop', async (req, res) => {
     if (sess.role !== 'owner') return res.status(403).json({ error: 'सिर्फ मालिक सेटिंग बदल सकता है' });
 
     const shopName = req.body.shopName !== undefined ? String(req.body.shopName).trim() : sess.shopName;
-    const upiId = req.body.upiId !== undefined ? String(req.body.upiId).trim() : sess.upiId;
+    const upiId = req.body.upiId !== undefined ? String(req.body.upiId).trim() : (sess.upiId || '');
+    const shopPhone = req.body.shopPhone !== undefined ? normalizePhone(req.body.shopPhone) : normalizePhone(sess.shopPhone || sess.phone || '');
+    const shopWhatsapp = req.body.shopWhatsapp !== undefined ? normalizePhone(req.body.shopWhatsapp) : normalizePhone(sess.shopWhatsapp || shopPhone);
+    const shopIconDataUrl = req.body.shopIconDataUrl !== undefined ? String(req.body.shopIconDataUrl || '') : undefined;
+    const qrDataUrl = req.body.qrDataUrl !== undefined ? String(req.body.qrDataUrl || '') : undefined;
+
     if (shopName.length < 2) return res.status(400).json({ error: 'दुकान का नाम कम से कम 2 अक्षर का होना चाहिए' });
 
     if (pool) {
-      await pool.query('UPDATE shops SET shop_name = $1, upi_id = $2 WHERE id = $3', [shopName, upiId, sess.shopId]);
+      const curR = await pool.query('SELECT shop_icon_url, qr_data_url FROM shops WHERE id = $1 LIMIT 1', [sess.shopId]);
+      const cur = curR.rows[0] || {};
+      const nextIcon = shopIconDataUrl !== undefined ? shopIconDataUrl : (cur.shop_icon_url || '');
+      const nextQr = qrDataUrl !== undefined ? qrDataUrl : (cur.qr_data_url || '');
+
+      await pool.query(
+        'UPDATE shops SET shop_name = $1, upi_id = $2, shop_phone = $3, shop_whatsapp = $4, shop_icon_url = $5, qr_data_url = $6 WHERE id = $7',
+        [shopName, upiId, shopPhone, shopWhatsapp, nextIcon, nextQr, sess.shopId]
+      );
+      return res.json({
+        ok: true,
+        shop: { shopName, upiId, shopPhone, shopWhatsapp, shopIconDataUrl: nextIcon, qrDataUrl: nextQr }
+      });
     } else {
       const sh = memoryDb.shops.find(s => s.id === sess.shopId);
-      if (sh) { sh.shop_name = shopName; sh.upi_id = upiId; }
+      if (sh) {
+        sh.shop_name = shopName;
+        sh.upi_id = upiId;
+        sh.shop_phone = shopPhone;
+        sh.shop_whatsapp = shopWhatsapp;
+        if (shopIconDataUrl !== undefined) sh.shop_icon_url = shopIconDataUrl;
+        if (qrDataUrl !== undefined) sh.qr_data_url = qrDataUrl;
+      }
+      return res.json({
+        ok: true,
+        shop: {
+          shopName, upiId, shopPhone, shopWhatsapp,
+          shopIconDataUrl: sh?.shop_icon_url || '',
+          qrDataUrl: sh?.qr_data_url || ''
+        }
+      });
     }
-    return res.json({ ok: true, shopName, upiId });
   } catch (err) {
     console.error('Shop update error:', err);
     return res.status(500).json({ error: 'दुकान सेटिंग सेव नहीं हो पाई' });
@@ -598,11 +634,18 @@ app.get('/api/sync', async (req, res) => {
         sess.role === 'owner'
           ? pool.query('SELECT id, name, phone, permissions, max_disc, active FROM staff_members WHERE shop_id = $1 ORDER BY joined_at DESC', [sess.shopId])
           : Promise.resolve({ rows: [] }),
-        pool.query('SELECT shop_name, upi_id FROM shops WHERE id = $1 LIMIT 1', [sess.shopId])
+        pool.query('SELECT shop_name, owner_phone, shop_phone, shop_whatsapp, upi_id, shop_icon_url, qr_data_url FROM shops WHERE id = $1 LIMIT 1', [sess.shopId])
       ]);
 
       return res.json({
-        shop: shopR.rows[0] ? { shopName: shopR.rows[0].shop_name, upiId: shopR.rows[0].upi_id || '' } : null,
+        shop: shopR.rows[0] ? {
+          shopName: shopR.rows[0].shop_name,
+          shopPhone: shopR.rows[0].shop_phone || shopR.rows[0].owner_phone || '',
+          shopWhatsapp: shopR.rows[0].shop_whatsapp || shopR.rows[0].shop_phone || shopR.rows[0].owner_phone || '',
+          upiId: shopR.rows[0].upi_id || '',
+          shopIconDataUrl: shopR.rows[0].shop_icon_url || '',
+          qrDataUrl: shopR.rows[0].qr_data_url || ''
+        } : null,
         items: itemsR.rows.map(r => ({
           id: r.id, name: r.name, barcode: r.barcode || '',
           price: Number(r.price || 0), cost: Number(r.cost || 0),
