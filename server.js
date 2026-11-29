@@ -80,6 +80,25 @@ const DEFAULT_PERMISSIONS = {
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
+
+function isValidTenDigitPhone(raw) {
+  const digits = String(raw ?? '').trim();
+  return /^\d{10}$/.test(digits);
+}
+
+function isStrongPassword(pw) {
+  const s = String(pw ?? '');
+  if (s.length < 8) return false;
+  if (!/[a-z]/.test(s)) return false;
+  if (!/[A-Z]/.test(s)) return false;
+  if (!/[0-9]/.test(s)) return false;
+  if (!/[^A-Za-z0-9]/.test(s)) return false;
+  return true;
+}
+
+const STRONG_PW_MSG = 'पासवर्ड कम से कम 8 अक्षर का होना चाहिए जिसमें बड़ा अक्षर (A-Z), छोटा अक्षर (a-z), अंक (0-9) और स्पेशल कैरेक्टर (!@#$) शामिल हों।';
+const PHONE_10_MSG = 'मोबाइल नंबर ठीक 10 अंकों का होना चाहिए (सिर्फ नंबर, अक्षर नहीं)।';
+
 function normalizePhone(raw) {
   return String(raw || '').replace(/\D/g, '').slice(-10);
 }
@@ -308,23 +327,27 @@ app.get('/api/health', async (_req, res) => {
 app.post('/api/auth/register', async (req, res) => {
   try {
     const shopName = String(req.body.shop_name || req.body.shopName || '').trim();
-    const phone = normalizePhone(req.body.phone);
-    const password = String(req.body.password || '').trim();
-    const upiId = String(req.body.upi_id || '').trim();
+    const rawPhone = String(req.body.phone ?? '').trim();
+    const password = String(req.body.password || '');
+    const upiId = String(req.body.upi_id || req.body.upiId || '').trim();
 
     if (shopName.length < 2) return res.status(400).json({ error: 'दुकान का नाम कम से कम 2 अक्षर का होना चाहिए' });
-    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
-    if (password.length < 4) return res.status(400).json({ error: 'पासवर्ड कम से कम 4 अक्षर का होना चाहिए' });
+    if (!isValidTenDigitPhone(rawPhone)) return res.status(400).json({ error: PHONE_10_MSG });
+    if (!isStrongPassword(password)) return res.status(400).json({ error: STRONG_PW_MSG });
 
+    const phone = rawPhone;
     const shopId = `shop-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     if (pool) {
       const dup = await pool.query('SELECT id FROM shops WHERE LOWER(shop_name) = LOWER($1) OR owner_phone = $2 LIMIT 1', [shopName, phone]);
       if (dup.rows.length > 0) return res.status(409).json({ error: 'यह दुकान या मोबाइल नंबर पहले से रजिस्टर है' });
-      await pool.query('INSERT INTO shops (id, shop_name, owner_phone, owner_password, upi_id) VALUES ($1, $2, $3, $4, $5)', [shopId, shopName, phone, password, upiId]);
+      await pool.query(
+        'INSERT INTO shops (id, shop_name, owner_phone, shop_phone, shop_whatsapp, owner_password, upi_id) VALUES ($1, $2, $3, $3, $3, $4, $5)',
+        [shopId, shopName, phone, password, upiId]
+      );
     } else {
       const dup = memoryDb.shops.find(s => s.shop_name.toLowerCase() === shopName.toLowerCase() || s.owner_phone === phone);
       if (dup) return res.status(409).json({ error: 'यह दुकान या मोबाइल नंबर पहले से रजिस्टर है' });
-      memoryDb.shops.push({ id: shopId, shop_name: shopName, owner_phone: phone, owner_password: password, upi_id: upiId });
+      memoryDb.shops.push({ id: shopId, shop_name: shopName, owner_phone: phone, shop_phone: phone, shop_whatsapp: phone, owner_password: password, upi_id: upiId });
     }
     return res.status(201).json({ shop: { id: shopId, shopName, ownerPhone: phone, upiId } });
   } catch (err) {
@@ -333,54 +356,17 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-app.post('/api/auth/otp', async (req, res) => {
-  try {
-    const phone = normalizePhone(req.body.phone);
-    const role = req.body.role === 'staff' ? 'staff' : 'owner';
-    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
-
-    if (role === 'owner') {
-      if (pool) {
-        const found = await pool.query('SELECT id FROM shops WHERE owner_phone = $1 LIMIT 1', [phone]);
-        if (!found.rows.length) return res.status(404).json({ error: 'यह मालिक नंबर रजिस्टर नहीं है' });
-      } else if (!memoryDb.shops.some(s => s.owner_phone === phone)) {
-        return res.status(404).json({ error: 'यह मालिक नंबर रजिस्टर नहीं है' });
-      }
-    } else if (pool) {
-      const found = await pool.query('SELECT id FROM staff_members WHERE phone = $1 AND active = TRUE LIMIT 1', [phone]);
-      if (!found.rows.length) return res.status(404).json({ error: 'यह स्टाफ नंबर एक्टिव नहीं है' });
-    } else if (!memoryDb.staff_members.some(s => s.phone === phone && s.active !== false)) {
-      return res.status(404).json({ error: 'यह स्टाफ नंबर एक्टिव नहीं है' });
-    }
-
-    const otp = String(Math.floor(100000 + Math.random() * 900000));
-    memoryDb.otps.set(`${role}:${phone}`, { otp, expiresAt: Date.now() + 5 * 60 * 1000 });
-    return res.json({ ok: true, otp });
-  } catch (err) {
-    console.error('OTP error:', err);
-    return res.status(500).json({ error: 'OTP भेजने में समस्या आई' });
-  }
-});
 
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const phone = normalizePhone(req.body.phone);
+    const rawPhone = String(req.body.phone ?? '').trim();
     const role = req.body.role === 'staff' ? 'staff' : 'owner';
-    const method = req.body.method === 'otp' ? 'otp' : 'password';
     const password = String(req.body.password || '');
-    const otp = String(req.body.otp || '').trim();
 
-    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: '10 अंकों का सही मोबाइल नंबर डालें' });
+    if (!isValidTenDigitPhone(rawPhone)) return res.status(400).json({ error: PHONE_10_MSG });
+    if (!password) return res.status(400).json({ error: 'कृपया पासवर्ड डालें' });
 
-    if (method === 'otp') {
-      const otpEntry = memoryDb.otps.get(`${role}:${phone}`);
-      if (!otpEntry || Date.now() > otpEntry.expiresAt || otpEntry.otp !== otp) {
-        return res.status(401).json({ error: 'OTP गलत या एक्सपायर हो चुका है' });
-      }
-      memoryDb.otps.delete(`${role}:${phone}`);
-    } else if (!password.trim()) {
-      return res.status(400).json({ error: 'कृपया पासवर्ड डालें' });
-    }
+    const phone = rawPhone;
 
     if (role === 'owner') {
       let shopRow = null;
@@ -391,11 +377,19 @@ app.post('/api/auth/login', async (req, res) => {
         shopRow = memoryDb.shops.find(s => s.owner_phone === phone) || null;
       }
       if (!shopRow) return res.status(404).json({ error: 'मालिक खाता नहीं मिला' });
-      if (method === 'password' && shopRow.owner_password !== password) return res.status(401).json({ error: 'पासवर्ड गलत है' });
+      if (shopRow.owner_password !== password) return res.status(401).json({ error: 'पासवर्ड गलत है' });
 
       const sessionObj = {
-        role: 'owner', shopId: shopRow.id, shopName: shopRow.shop_name,
-        phone: shopRow.owner_phone, upiId: shopRow.upi_id || '', userName: 'मालिक',
+        role: 'owner',
+        shopId: shopRow.id,
+        shopName: shopRow.shop_name,
+        phone: shopRow.owner_phone,
+        shopPhone: shopRow.shop_phone || shopRow.owner_phone,
+        shopWhatsapp: shopRow.shop_whatsapp || shopRow.shop_phone || shopRow.owner_phone,
+        upiId: shopRow.upi_id || '',
+        shopIconDataUrl: shopRow.shop_icon_url || '',
+        qrDataUrl: shopRow.qr_data_url || '',
+        userName: 'मालिक',
         permissions: { sell: true, viewStock: true, editStock: true, buy: true, viewKhata: true, addUdhar: true, collect: true, sendKhata: true, disc: true, report: true },
         loginDateKey: getTodayDateKey()
       };
@@ -416,14 +410,23 @@ app.post('/api/auth/login', async (req, res) => {
       if (staffRow) shopRow = memoryDb.shops.find(s => s.id === staffRow.shop_id) || null;
     }
 
-    if (!staffRow || !shopRow) return res.status(404).json({ error: 'स्टाफ खाता नहीं मिला' });
-    if (method === 'password' && staffRow.password !== password) return res.status(401).json({ error: 'स्टाफ पासवर्ड गलत है' });
+    if (!staffRow || !shopRow) return res.status(404).json({ error: 'स्टाफ खाता नहीं मिला या इनएक्टिव है' });
+    if (staffRow.password !== password) return res.status(401).json({ error: 'स्टाफ पासवर्ड गलत है' });
 
     const sessionObj = {
-      role: 'staff', shopId: shopRow.id, shopName: shopRow.shop_name,
-      phone: staffRow.phone, upiId: shopRow.upi_id || '', userName: staffRow.name,
+      role: 'staff',
+      shopId: shopRow.id,
+      shopName: shopRow.shop_name,
+      phone: staffRow.phone,
+      shopPhone: shopRow.shop_phone || shopRow.owner_phone || '',
+      shopWhatsapp: shopRow.shop_whatsapp || shopRow.shop_phone || shopRow.owner_phone || '',
+      upiId: shopRow.upi_id || '',
+      shopIconDataUrl: shopRow.shop_icon_url || '',
+      qrDataUrl: shopRow.qr_data_url || '',
+      userName: staffRow.name,
       permissions: { ...DEFAULT_PERMISSIONS, ...(staffRow.permissions || {}) },
-      maxDisc: staffRow.max_disc ?? 5, loginDateKey: getTodayDateKey()
+      maxDisc: staffRow.max_disc ?? 5,
+      loginDateKey: getTodayDateKey()
     };
     const token = await issueSessionToken(sessionObj);
     return res.json({ token, session: sessionObj });
@@ -487,6 +490,54 @@ app.patch('/api/shop', async (req, res) => {
   }
 });
 
+
+app.post('/api/auth/change-password', async (req, res) => {
+  try {
+    const sess = await resolveSessionFromReq(req);
+    if (!sess) return res.status(401).json({ error: 'Unauthorized' });
+
+    const currentPassword = String(req.body.currentPassword || '');
+    const newPassword = String(req.body.newPassword || '');
+
+    if (!currentPassword) return res.status(400).json({ error: 'वर्तमान पासवर्ड डालें' });
+    if (!isStrongPassword(newPassword)) return res.status(400).json({ error: STRONG_PW_MSG });
+    if (currentPassword === newPassword) return res.status(400).json({ error: 'नया पासवर्ड पुराने पासवर्ड से अलग होना चाहिए' });
+
+    if (sess.role === 'owner') {
+      if (pool) {
+        const r = await pool.query('SELECT owner_password FROM shops WHERE id = $1 LIMIT 1', [sess.shopId]);
+        const row = r.rows[0];
+        if (!row) return res.status(404).json({ error: 'दुकान खाता नहीं मिला' });
+        if (row.owner_password !== currentPassword) return res.status(401).json({ error: 'वर्तमान पासवर्ड गलत है' });
+        await pool.query('UPDATE shops SET owner_password = $1 WHERE id = $2', [newPassword, sess.shopId]);
+      } else {
+        const sh = memoryDb.shops.find(s => s.id === sess.shopId);
+        if (!sh) return res.status(404).json({ error: 'दुकान खाता नहीं मिला' });
+        if (sh.owner_password !== currentPassword) return res.status(401).json({ error: 'वर्तमान पासवर्ड गलत है' });
+        sh.owner_password = newPassword;
+      }
+      return res.json({ ok: true, message: 'पासवर्ड सफलतापूर्वक बदल गया' });
+    }
+
+    if (pool) {
+      const sr = await pool.query('SELECT password FROM staff_members WHERE shop_id = $1 AND phone = $2 AND active = TRUE LIMIT 1', [sess.shopId, sess.phone]);
+      const st = sr.rows[0];
+      if (!st) return res.status(404).json({ error: 'स्टाफ खाता नहीं मिला' });
+      if (st.password !== currentPassword) return res.status(401).json({ error: 'वर्तमान पासवर्ड गलत है' });
+      await pool.query('UPDATE staff_members SET password = $1 WHERE shop_id = $2 AND phone = $3', [newPassword, sess.shopId, sess.phone]);
+    } else {
+      const st = memoryDb.staff_members.find(s => s.shop_id === sess.shopId && s.phone === sess.phone && s.active !== false);
+      if (!st) return res.status(404).json({ error: 'स्टाफ खाता नहीं मिला' });
+      if (st.password !== currentPassword) return res.status(401).json({ error: 'वर्तमान पासवर्ड गलत है' });
+      st.password = newPassword;
+    }
+    return res.json({ ok: true, message: 'पासवर्ड सफलतापूर्वक बदल गया' });
+  } catch (err) {
+    console.error('Change password error:', err);
+    return res.status(500).json({ error: 'पासवर्ड बदलने में समस्या आई' });
+  }
+});
+
 app.post('/api/auth/staff/invite', async (req, res) => {
   try {
     const sess = await resolveSessionFromReq(req);
@@ -494,9 +545,9 @@ app.post('/api/auth/staff/invite', async (req, res) => {
     if (sess.role !== 'owner') return res.status(403).json({ error: 'सिर्फ मालिक इनवाइट बना सकता है' });
 
     const name = String(req.body.name || '').trim();
-    const phone = normalizePhone(req.body.phone);
+    const phone = String(req.body.phone ?? '').trim();
     const permissions = { ...DEFAULT_PERMISSIONS, ...(req.body.permissions || {}) };
-    if (name.length < 2 || !/^[6-9]\d{9}$/.test(phone)) {
+    if (name.length < 2 || !isValidTenDigitPhone(phone)) {
       return res.status(400).json({ error: 'स्टाफ का नाम और 10 अंकों का सही मोबाइल डालें' });
     }
 
@@ -520,8 +571,11 @@ app.post('/api/auth/staff/register', async (req, res) => {
   try {
     const inviteCode = String(req.body.inviteCode || '').trim();
     const password = String(req.body.password || '').trim();
-    if (!inviteCode || password.length < 4) {
-      return res.status(400).json({ error: 'इनवाइट कोड और कम से कम 4 अक्षर का पासवर्ड डालें' });
+    if (!inviteCode) {
+      return res.status(400).json({ error: 'इनवाइट कोड डालें' });
+    }
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({ error: STRONG_PW_MSG });
     }
 
     if (pool) {
