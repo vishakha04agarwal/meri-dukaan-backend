@@ -1,65 +1,107 @@
 const express = require('express');
 const router = express.Router();
 
-// Expected: req.db (pg Pool) or req.app.locals.pool
 function getPool(req) {
-  return req.db || req.app?.locals?.pool;
+  return req.db || req.app?.locals?.pool || global.__MD_POOL;
 }
 
-// POST /api/returns -> Return & Exchange credit note + atomic stock update
+async function adjustStock(client, shopId, itemId, variantId, deltaQty) {
+  if (!itemId || !deltaQty) return;
+  const { rows } = await client.query(
+    'SELECT id, stock, variants FROM items WHERE id::text = $1::text AND shop_id::text = $2::text FOR UPDATE',
+    [String(itemId), String(shopId)]
+  );
+  if (!rows.length) return;
+  const item = rows[0];
+  const variants = Array.isArray(item.variants) ? [...item.variants] : [];
+
+  if (variantId && variants.length > 0) {
+    let matched = false;
+    const updatedVariants = variants.map((v) => {
+      if (String(v.id || v.label) === String(variantId)) {
+        matched = true;
+        return { ...v, stock: Math.max(0, Number(v.stock || 0) + Number(deltaQty)) };
+      }
+      return v;
+    });
+    if (matched) {
+      const totalStock = updatedVariants.reduce((sum, v) => sum + Number(v.stock || 0), 0);
+      await client.query(
+        'UPDATE items SET variants = $1::jsonb, stock = $2 WHERE id::text = $3::text',
+        [JSON.stringify(updatedVariants), totalStock, String(itemId)]
+      );
+      return;
+    }
+  }
+
+  await client.query(
+    'UPDATE items SET stock = GREATEST(0, COALESCE(stock, 0) + $1) WHERE id::text = $2::text',
+    [Number(deltaQty), String(itemId)]
+  );
+}
+
+router.post('/items/:id/variants', async (req, res, next) => {
+  const pool = getPool(req);
+  if (!pool) return res.status(500).json({ ok: false, message: 'DB pool missing' });
+  try {
+    const { shopId, variants = [] } = req.body || {};
+    const totalStock = variants.reduce((s, v) => s + Math.max(0, Number(v.stock || 0)), 0);
+    const { rows } = await pool.query(
+      `UPDATE items
+       SET variants = $1::jsonb,
+           stock = CASE WHEN jsonb_array_length($1::jsonb) > 0 THEN $2 ELSE stock END
+       WHERE id::text = $3::text AND ($4::text IS NULL OR shop_id::text = $4::text)
+       RETURNING *`,
+      [JSON.stringify(variants), totalStock, String(req.params.id), shopId ? String(shopId) : null]
+    );
+    return res.json({ ok: true, item: rows[0] || null });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.post('/returns', async (req, res, next) => {
   const pool = getPool(req);
-  if (!pool) return res.status(500).json({ ok: false, message: 'Database pool not configured' });
+  if (!pool) return res.status(500).json({ ok: false, message: 'DB pool missing' });
 
   const client = await pool.connect();
   try {
     const {
       shopId,
       originalBillId,
-      reason = '',
+      originalBillNo = '',
+      reason = 'साइज / पैक बदलना',
       returnedLines = [],
       exchangeLines = []
     } = req.body || {};
 
     if (!shopId || !originalBillId) {
-      return res.status(400).json({ ok: false, message: 'shopId and originalBillId are required' });
+      return res.status(400).json({ ok: false, message: 'shopId aur originalBillId zaroori hain' });
     }
 
     await client.query('BEGIN');
 
     let returnCredit = 0;
-    const normalizedReturned = [];
-    for (const line of returnedLines) {
-      const qty = Math.max(0, Number(line.qty || 0));
-      const price = Math.max(0, Number(line.price || 0));
+    const cleanReturned = [];
+    for (const r of returnedLines) {
+      const qty = Math.max(0, Number(r.qty || 0));
+      const price = Math.max(0, Number(r.price || 0));
       if (qty <= 0) continue;
       const lineTotal = Number((qty * price).toFixed(2));
       returnCredit += lineTotal;
-      normalizedReturned.push({ ...line, qty, price, lineTotal });
-
-      if (line.itemId) {
-        await client.query(
-          'UPDATE items SET stock = COALESCE(stock, 0) + $1 WHERE id::text = $2::text AND shop_id::text = $3::text',
-          [qty, String(line.itemId), String(shopId)]
-        );
-      }
+      cleanReturned.push({ ...r, qty, price, lineTotal });
+      await adjustStock(client, shopId, r.itemId, r.variantId, +qty);
     }
 
     let exchangeTotal = 0;
-    const normalizedExchange = [];
+    const cleanExchange = [];
     for (const ex of exchangeLines) {
       const qty = Math.max(1, Number(ex.qty || 1));
       const price = Math.max(0, Number(ex.price || 0));
       const lineTotal = Number((qty * price).toFixed(2));
       exchangeTotal += lineTotal;
-      normalizedExchange.push({ ...ex, qty, price, lineTotal });
-
-      if (ex.itemId) {
-        await client.query(
-          'UPDATE items SET stock = GREATEST(0, COALESCE(stock, 0) - $1) WHERE id::text = $2::text AND shop_id::text = $3::text',
-          [qty, String(ex.itemId), String(shopId)]
-        );
-      }
+      cleanExchange.push({ ...ex, qty, price, lineTotal });
+      await adjustStock(client, shopId, ex.itemId, ex.variantId, -qty);
     }
 
     returnCredit = Number(returnCredit.toFixed(2));
@@ -69,18 +111,19 @@ router.post('/returns', async (req, res, next) => {
 
     const { rows } = await client.query(
       `INSERT INTO bill_returns (
-         shop_id, slip_no, original_bill_id, reason,
+         shop_id, slip_no, original_bill_id, original_bill_no, reason,
          returned_items, exchange_items, return_credit, exchange_total, net_diff
        )
-       VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9)
+       VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10)
        RETURNING *`,
       [
         String(shopId),
         slipNo,
         String(originalBillId),
+        String(originalBillNo || originalBillId),
         String(reason),
-        JSON.stringify(normalizedReturned),
-        JSON.stringify(normalizedExchange),
+        JSON.stringify(cleanReturned),
+        JSON.stringify(cleanExchange),
         returnCredit,
         exchangeTotal,
         netDiff
@@ -91,7 +134,7 @@ router.post('/returns', async (req, res, next) => {
     return res.status(201).json({
       ok: true,
       slip: rows[0],
-      settlementType: netDiff < 0 ? 'REFUND_TO_CUSTOMER' : netDiff > 0 ? 'COLLECT_EXTRA' : 'SETTLED'
+      settlementType: netDiff < 0 ? 'REFUND' : netDiff > 0 ? 'COLLECT_EXTRA' : 'SETTLED'
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -101,17 +144,14 @@ router.post('/returns', async (req, res, next) => {
   }
 });
 
-// GET /api/returns?shopId=... -> List return/exchange credit notes
 router.get('/returns', async (req, res, next) => {
   const pool = getPool(req);
-  if (!pool) return res.status(500).json({ ok: false, message: 'Database pool not configured' });
-
+  if (!pool) return res.status(500).json({ ok: false, message: 'DB pool missing' });
   try {
     const { shopId } = req.query;
-    if (!shopId) return res.status(400).json({ ok: false, message: 'shopId query param is required' });
-
+    if (!shopId) return res.status(400).json({ ok: false, message: 'shopId required' });
     const { rows } = await pool.query(
-      'SELECT * FROM bill_returns WHERE shop_id::text = $1::text ORDER BY created_at DESC LIMIT 200',
+      'SELECT * FROM bill_returns WHERE shop_id::text = $1::text ORDER BY created_at DESC LIMIT 250',
       [String(shopId)]
     );
     return res.json({ ok: true, returns: rows });
@@ -120,15 +160,32 @@ router.get('/returns', async (req, res, next) => {
   }
 });
 
-// POST /api/khata/settle -> Record partial or selected bill settlement
+router.patch('/purchases/:id/supplier', async (req, res, next) => {
+  const pool = getPool(req);
+  if (!pool) return res.status(500).json({ ok: false, message: 'DB pool missing' });
+  try {
+    const { agencyName = '', contactPerson = '', contactPhone = '' } = req.body || {};
+    const { rows } = await pool.query(
+      `UPDATE purchases
+       SET agency_name = $1, contact_person = $2, contact_phone = $3
+       WHERE id::text = $4::text
+       RETURNING *`,
+      [String(agencyName), String(contactPerson), String(contactPhone), String(req.params.id)]
+    );
+    return res.json({ ok: true, purchase: rows[0] || null });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.post('/khata/settle', async (req, res, next) => {
   const pool = getPool(req);
-  if (!pool) return res.status(500).json({ ok: false, message: 'Database pool not configured' });
-
+  if (!pool) return res.status(500).json({ ok: false, message: 'DB pool missing' });
   try {
     const {
       shopId,
       customerId,
+      customerName = '',
       settledBillIds = [],
       paymentMode = 'CASH',
       amountPaid = 0,
@@ -136,21 +193,19 @@ router.post('/khata/settle', async (req, res, next) => {
     } = req.body || {};
 
     if (!shopId || !customerId || Number(amountPaid) <= 0) {
-      return res.status(400).json({
-        ok: false,
-        message: 'shopId, customerId, and positive amountPaid are required'
-      });
+      return res.status(400).json({ ok: false, message: 'shopId, customerId, amountPaid required' });
     }
 
     const { rows } = await pool.query(
       `INSERT INTO khata_settlements (
-         shop_id, customer_id, settled_bill_ids, payment_mode, amount_paid, note
+         shop_id, customer_id, customer_name, settled_bill_ids, payment_mode, amount_paid, note
        )
-       VALUES ($1::uuid, $2, $3::jsonb, $4, $5, $6)
+       VALUES ($1::uuid, $2, $3, $4::jsonb, $5, $6, $7)
        RETURNING *`,
       [
         String(shopId),
         String(customerId),
+        String(customerName),
         JSON.stringify(settledBillIds),
         String(paymentMode).toUpperCase(),
         Number(amountPaid),
@@ -164,15 +219,12 @@ router.post('/khata/settle', async (req, res, next) => {
   }
 });
 
-// GET /api/reports/galla?shopId=...&date=YYYY-MM-DD -> Daily cash drawer & return summary
 router.get('/reports/galla', async (req, res, next) => {
   const pool = getPool(req);
-  if (!pool) return res.status(500).json({ ok: false, message: 'Database pool not configured' });
-
+  if (!pool) return res.status(500).json({ ok: false, message: 'DB pool missing' });
   try {
     const { shopId, date } = req.query;
-    if (!shopId) return res.status(400).json({ ok: false, message: 'shopId query param is required' });
-
+    if (!shopId) return res.status(400).json({ ok: false, message: 'shopId required' });
     const targetDate = date || new Date().toISOString().slice(0, 10);
 
     const returnsRes = await pool.query(
@@ -197,11 +249,20 @@ router.get('/reports/galla', async (req, res, next) => {
       [String(shopId), String(targetDate)]
     );
 
+    const slipsRes = await pool.query(
+      `SELECT * FROM bill_returns
+       WHERE shop_id::text = $1::text
+         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date
+       ORDER BY created_at DESC`,
+      [String(shopId), String(targetDate)]
+    );
+
     return res.json({
       ok: true,
       date: targetDate,
       returns: returnsRes.rows[0],
-      khataSettlements: khataRes.rows[0]
+      khataSettlements: khataRes.rows[0],
+      returnSlips: slipsRes.rows
     });
   } catch (err) {
     return next(err);
