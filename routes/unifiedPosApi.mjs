@@ -28,6 +28,7 @@ const db = {
     }
   ],
   staff: [],
+  invites: [],
   sessions: new Map(),
   items: [],
   bills: [],
@@ -44,6 +45,7 @@ function loadDisk() {
       if (raw && typeof raw === "object") {
         if (Array.isArray(raw.shops) && raw.shops.length) db.shops = raw.shops;
         if (Array.isArray(raw.staff)) db.staff = raw.staff;
+        if (Array.isArray(raw.invites)) db.invites = raw.invites;
         if (Array.isArray(raw.items)) db.items = raw.items;
         if (Array.isArray(raw.bills)) db.bills = raw.bills;
         if (Array.isArray(raw.returns)) db.returns = raw.returns;
@@ -62,6 +64,7 @@ function saveDisk() {
       JSON.stringify({
         shops: db.shops,
         staff: db.staff,
+        invites: db.invites,
         items: db.items,
         bills: db.bills,
         returns: db.returns,
@@ -251,11 +254,97 @@ router.patch("/shop", requireAuth, (req, res) => {
   if (b.phone !== undefined) shop.phone = String(b.phone).trim();
   if (b.upiId !== undefined) shop.upiId = String(b.upiId).trim();
   if (b.pin !== undefined) shop.pin = String(b.pin).trim();
+  const iconVal = b.shopIconDataUrl ?? b.shop_icon_data_url;
+  if (iconVal !== undefined) shop.shopIconDataUrl = String(iconVal || "");
+  const qrVal = b.qrDataUrl ?? b.qr_data_url;
+  if (qrVal !== undefined) shop.qrDataUrl = String(qrVal || "");
   req.session.shopName = shop.shopName;
   req.session.phone = shop.phone;
   req.session.upiId = shop.upiId;
   saveDisk();
   res.json({ ok: true, shop });
+});
+
+
+router.post("/auth/staff/invite", requireAuth, (req, res) => {
+  if (req.session.role !== "owner") {
+    return res.status(403).json({ ok: false, error: "सिर्फ मालिक स्टाफ इनवाइट लिंक बना सकता है" });
+  }
+  const b = req.body || {};
+  const ttlMs = 30 * 60 * 1000;
+  const now = Date.now();
+  const code = "INV-" + crypto.randomBytes(4).toString("hex").toUpperCase();
+  const invite = {
+    code,
+    shopId: req.session.shopId,
+    shopName: req.session.shopName,
+    createdAt: now,
+    expiresAt: now + ttlMs,
+    used: false,
+    permissions: { ...DEFAULT_PERMS, ...(b.permissions || b.perm || {}) },
+    maxDisc: Number(b.maxDisc ?? 5)
+  };
+  db.invites.unshift(invite);
+  saveDisk();
+  return res.status(201).json({ ok: true, invite, code: invite.code, expiresAt: invite.expiresAt });
+});
+
+router.post("/auth/staff/register", (req, res) => {
+  const b = req.body || {};
+  const code = String(b.inviteCode || b.invite_code || b.code || "").trim();
+  const name = String(b.name || "").trim();
+  const phone = normPhone(b.phone || b.mobile || "");
+  const password = String(b.password || "");
+
+  if (!name || phone.length !== 10) {
+    return res.status(400).json({ ok: false, error: "नाम और 10 अंकों का मोबाइल नंबर ज़रूरी है" });
+  }
+
+  const inv = db.invites.find((x) => x.code === code);
+  if (!inv) {
+    return res.status(400).json({ ok: false, error: "अमान्य स्टाफ इनवाइट कोड" });
+  }
+  if (Date.now() > Number(inv.expiresAt || 0)) {
+    return res.status(410).json({ ok: false, error: "यह 30 मिनट वाला इनवाइट लिंक समाप्त हो चुका है" });
+  }
+
+  const shop = db.shops.find((s) => s.id === inv.shopId) || db.shops[0];
+  let member = db.staff.find((s) => s.shopId === shop.id && normPhone(s.phone) === phone);
+  if (member) {
+    member.name = name;
+    if (password) member.password = password;
+    member.perm = { ...DEFAULT_PERMS, ...(inv.permissions || {}) };
+    member.maxDisc = Number(inv.maxDisc ?? 5);
+    member.active = true;
+  } else {
+    member = {
+      id: "st-" + crypto.randomBytes(4).toString("hex"),
+      shopId: shop.id,
+      name,
+      phone,
+      password,
+      perm: { ...DEFAULT_PERMS, ...(inv.permissions || {}) },
+      maxDisc: Number(inv.maxDisc ?? 5),
+      active: true
+    };
+    db.staff.unshift(member);
+  }
+  inv.used = true;
+  saveDisk();
+
+  const session = {
+    role: "staff",
+    staffId: member.id,
+    shopId: shop.id,
+    shopName: shop.shopName,
+    phone: member.phone,
+    upiId: shop.upiId || "",
+    userName: member.name,
+    permissions: { ...DEFAULT_PERMS, ...(member.perm || {}) },
+    maxDisc: member.maxDisc
+  };
+  const token = issueToken(session);
+  return res.status(201).json({ ok: true, token, session, user: session });
 });
 
 router.get("/staff", requireAuth, (req, res) => {
@@ -342,7 +431,16 @@ function handlePush(req, res) {
 router.post("/sync", requireAuth, handlePush);
 router.post("/sync/push", requireAuth, handlePush);
 
+
+function hasPerm(session, key) {
+  if (!session) return false;
+  if (session.role === "owner") return true;
+  const p = session.permissions || {};
+  return p[key] !== false;
+}
+
 router.post("/items", requireAuth, (req, res) => {
+  if (!hasPerm(req.session, "editStock")) return res.status(403).json({ ok: false, error: "स्टॉक जोड़ने की अनुमति नहीं है" });
   const b = req.body || {};
   const name = String(b.name || "").trim();
   if (!name) return res.status(400).json({ ok: false, error: "आइटम का नाम ज़रूरी है" });
@@ -463,6 +561,7 @@ router.get("/purchases", requireAuth, (req, res) => {
 });
 
 router.post("/purchases", requireAuth, (req, res) => {
+  if (!hasPerm(req.session, "buy")) return res.status(403).json({ ok: false, error: "खरीद दर्ज करने की अनुमति नहीं है" });
   const b = req.body || {};
   const p = b.purchase && typeof b.purchase === "object" ? b.purchase : b;
   const qty = Number(p.qty || 0);
@@ -520,6 +619,7 @@ router.get("/khata", requireAuth, (req, res) => {
 });
 
 router.post("/khata/settle", requireAuth, (req, res) => {
+  if (!hasPerm(req.session, "collect")) return res.status(403).json({ ok: false, error: "उधारी जमा लेने की अनुमति नहीं है" });
   const b = req.body || {};
   const key = String(b.key || "").trim();
   const amount = Number(b.amount || 0);
